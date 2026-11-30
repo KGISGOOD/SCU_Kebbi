@@ -1,17 +1,13 @@
 """HTTP and console mocks only; never contact an API or load a model."""
-import importlib.util
 import http.client
 import io
 import json
-from pathlib import Path
 import socket
 import unittest
 import urllib.error
 from unittest.mock import Mock, patch
 
-SPEC = importlib.util.spec_from_file_location('chat_v6', Path(__file__).with_name('chat_v6.py'))
-chat = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(chat)
+from baseline_api import chat
 
 
 def response(body, status=200):

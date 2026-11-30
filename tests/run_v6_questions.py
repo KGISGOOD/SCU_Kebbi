@@ -22,6 +22,37 @@ HISTORY_HEADER = ['問題', '答案', '回答來源', 'Embedding 耗時（秒）
                   'Cache 耗時（秒）', 'RAG 檢索耗時（秒）', 'SD 生成耗時（秒）',
                   'Greedy 驗證耗時（秒）', '資源驗證耗時（秒）', '總耗時（秒）', 'Output Tokens']
 HEADER = ['問題分類'] + HISTORY_HEADER
+VERIFIED_API = 'integrated_speculative'
+SD_ONLY_API = 'integrated_speculative_sd_only'
+
+
+def run_paths(sd_only=False):
+    """Keep original defaults; SD Only has its own CSV, checkpoint and lock."""
+    if sd_only:
+        return (SD_ONLY_API, ROOT/'tests/results/v6_sd_only_test_results.csv',
+                ROOT/'experiments/results/api_logs/v6_sd_only_chat_history.csv')
+    return (VERIFIED_API, ROOT/'tests/results/v6_test_results.csv',
+            ROOT/'experiments/results/api_logs/v6_chat_history.csv')
+
+
+def check_health(health, api_mode):
+    if (health.get('status') != 'ready' or health.get('api_mode') != api_mode
+            or health.get('models_ready') is not True or health.get('accepting_requests') is not True):
+        raise ValueError('V6 API 未 ready、仍忙碌或模式不符；預期 ' + api_mode)
+    if api_mode == SD_ONLY_API and health.get('greedy_verification_enabled') is not False:
+        raise ValueError('SD Only API 必須明確顯示 greedy_verification_enabled=false')
+
+
+def check_sd_only_response(response):
+    if response.get('api_mode') != SD_ONLY_API:
+        raise ValueError('回應模式不是 SD Only，停止以免混用結果')
+    if response.get('answer_source') == 'rag':
+        sd = response.get('speculative') or {}
+        if (sd.get('used') is not True or sd.get('final_generation_source') != 'sd'
+                or sd.get('greedy_verification_enabled') is not False
+                or 'greedy_verification_seconds' not in sd or sd['greedy_verification_seconds'] is not None
+                or sd.get('lossless_status') != 'not_checked_sd_only'):
+            raise ValueError('SD Only 生成紀錄不符：必須使用 SD，且 Greedy 耗時為 null、對照未執行')
 
 
 def expectations(directory, category=None):
@@ -127,7 +158,9 @@ def exclusive(path):
 
 
 def run(plan, output, history, base_url, timeout=180, resume=False, restart=False,
-        retry_uncertain=False, client=http_json, references=None):
+        retry_uncertain=False, client=http_json, references=None, api_mode=VERIFIED_API):
+    if api_mode not in (VERIFIED_API, SD_ONLY_API):
+        raise ValueError('不支援的 API 模式')
     if references is not None and [(r['category'], r['question']) for r in references] != list(plan):
         raise ValueError('參考資料與執行題目不符')
     output, history = Path(output).resolve(), Path(history).resolve()
@@ -135,11 +168,16 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
         raise ValueError('結果路徑不可指向 API 歷史紀錄')
     if resume and restart:
         raise ValueError('resume 與 restart 不可同時使用')
+    preflight = None
+    if api_mode == SD_ONLY_API:
+        # Refuse a wrong server before creating or overwriting SD Only results.
+        preflight = client(base_url, 'GET', '/health', min(timeout, 15))
+        check_health(preflight, api_mode)
     output.parent.mkdir(parents=True, exist_ok=True)
     state_path = output.with_suffix('.state.json')
     with exclusive(output.with_suffix('.lock')):
         digest = hashlib.sha256(json.dumps(plan, ensure_ascii=False).encode('utf-8')).hexdigest()
-        expected = {'plan_sha256': digest, 'base_url': base_url, 'history_file': str(history)}
+        expected = {'plan_sha256': digest, 'base_url': base_url, 'history_file': str(history), 'api_mode': api_mode}
         if references is not None:
             expected['expectations_sha256'] = hashlib.sha256(json.dumps(references, ensure_ascii=False).encode('utf-8')).hexdigest()
         if output.exists() and not (resume or restart):
@@ -150,7 +188,8 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
             print('續跑只驗證題目與結果前綴；無法確認 API 是否曾重啟或 Cache 是否曾被其他用戶改變。', flush=True)
             saved = read_csv(output, HEADER)
             state = json.loads(state_path.read_text(encoding='utf-8'))
-            if any(state.get(k) != v for k, v in expected.items()):
+            # Checkpoints written before mode selection existed belong only to the original API.
+            if any(state.get(k, VERIFIED_API if k == 'api_mode' else None) != v for k, v in expected.items()):
                 raise ValueError('題庫、分類、API 或歷史路徑變動，拒絕混用結果')
             if len(saved) > len(plan):
                 raise ValueError('結果筆數超過題庫')
@@ -158,6 +197,8 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
                 if row[:2] != list(plan[i]):
                     raise ValueError('續跑問題分類或順序不符，第 %d 筆' % (i+1))
                 validate_record(row[1:])
+                if api_mode == SD_ONLY_API and (row[9] != '' or row[3] == 'RAG + Target Greedy Fallback'):
+                    raise ValueError('SD Only 續跑資料含 Greedy 耗時或備援來源，拒絕混用')
             pending = state.get('pending')
             if pending is not None:
                 if pending == len(saved)-1:
@@ -176,14 +217,13 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
                 csv.writer(stream).writerow(HEADER)
                 stream.flush()
                 os.fsync(stream.fileno())
+        state['api_mode'] = api_mode
         write_state(state_path, state)
         if len(saved) == len(plan):
             print('所有題目已完成，未呼叫 API。', flush=True)
             return len(saved)
-        health = client(base_url, 'GET', '/health', min(timeout, 15))
-        if (health.get('status') != 'ready' or health.get('api_mode') != 'integrated_speculative'
-                or health.get('models_ready') is not True or health.get('accepting_requests') is not True):
-            raise ValueError('V6 API 尚未 ready 或仍忙碌，停止測試；初始化失敗請查 API 日誌，不能判定為 FAQ 相似度不足')
+        if preflight is None:
+            check_health(client(base_url, 'GET', '/health', min(timeout, 15)), api_mode)
         with output.open('a', encoding='utf-8', newline='') as stream:
             writer = csv.writer(stream)
             for index in range(len(saved), len(plan)):
@@ -195,6 +235,8 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
                     response = client(base_url, 'POST', '/chat', timeout, {'question': question})
                     if response.get('success') is not True or response.get('error'):
                         raise ValueError('API 問答失敗: ' + str(response.get('error')))
+                    if api_mode == SD_ONLY_API:
+                        check_sd_only_response(response)
                     answer = response.get('answer')
                     if not isinstance(answer, str) or not answer.strip() or not response.get('request_id'):
                         raise ValueError('API 成功回應不完整')
@@ -206,6 +248,8 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
                     if response.get('answer_source') == 'rag' and (response.get('speculative') or {}).get('final_generation_source') == 'target_greedy_fallback':
                         source = 'RAG + Target Greedy Fallback'
                     validate_record(row)
+                    if api_mode == SD_ONLY_API and row[8] != '':
+                        raise ValueError('SD Only 歷史 CSV 的 Greedy 耗時必須留空，不得為0或其他數值')
                     if row[:3] != [question, answer, source]:
                         raise ValueError('API 回應與歷史 CSV 不一致')
                     row = list(row)
@@ -245,7 +289,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--base-url', default='http://127.0.0.1:8000')
     parser.add_argument('--category', choices=list('ABCDEF'))
-    parser.add_argument('--history-file', type=Path, default=ROOT/'experiments/results/api_logs/v6_chat_history.csv',
+    parser.add_argument('--sd-only', action='store_true', help='要求 SD Only API，使用獨立結果及續跑檔')
+    parser.add_argument('--history-file', type=Path, default=None,
                         help='API 實際歷史 CSV；遠端 API 必須提供可讀取的共用路徑')
     parser.add_argument('--timeout', type=float, default=180)
     group = parser.add_mutually_exclusive_group()
@@ -256,9 +301,11 @@ def main():
     if not math.isfinite(args.timeout) or args.timeout <= 0 or (args.retry_uncertain and not args.resume):
         parser.error('timeout 必須為正數；retry-uncertain 必須搭配 resume')
     try:
-        run(questions(ROOT/'tests/questions', args.category), ROOT/'tests/results/v6_test_results.csv',
-            args.history_file, args.base_url, args.timeout, args.resume, args.restart, args.retry_uncertain,
-            references=expectations(ROOT/'tests/questions', args.category))
+        api_mode, output, history = run_paths(args.sd_only)
+        run(questions(ROOT/'tests/questions', args.category), output,
+            args.history_file if args.history_file is not None else history,
+            args.base_url, args.timeout, args.resume, args.restart, args.retry_uncertain,
+            references=expectations(ROOT/'tests/questions', args.category), api_mode=api_mode)
     except (Exception, KeyboardInterrupt) as exc:
         parser.exit(1, '測試停止: %s\n' % exc)
 
