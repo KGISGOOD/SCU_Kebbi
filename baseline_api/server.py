@@ -32,6 +32,8 @@ LOG = logging.getLogger("baseline_api")
 V6_CSV_COLUMNS = ['問題', '答案', '回答來源', 'Embedding 耗時（秒）', 'FAQ 耗時（秒）',
                   'Cache 耗時（秒）', 'RAG 檢索耗時（秒）', 'SD 生成耗時（秒）',
                   'Greedy 驗證耗時（秒）', '資源驗證耗時（秒）', '總耗時（秒）', 'Output Tokens']
+THREE_B_CSV_COLUMNS = list(V6_CSV_COLUMNS)
+THREE_B_CSV_COLUMNS[8] = 'Greedy 生成耗時（秒）'
 _CSV_LOCK = threading.Lock()
 
 
@@ -42,8 +44,9 @@ class TimingJSONResponse(JSONResponse):
 
 class V6History:
     """Append-only Excel CSV, serialized across threads and service processes."""
-    def __init__(self, path):
+    def __init__(self, path, columns=None):
         self.path = Path(path)
+        self.columns = list(V6_CSV_COLUMNS if columns is None else columns)
         self.written = set()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._write(None, None)
@@ -68,11 +71,11 @@ class V6History:
                     # Validate existing records at startup, not just their column names.
                     data = stream.read().decode('utf-8-sig')
                     rows = list(csv.reader(io.StringIO(data, newline=''), strict=True))
-                    if rows and (rows[0] != V6_CSV_COLUMNS or any(len(r) != len(V6_CSV_COLUMNS) for r in rows[1:])):
+                    if rows and (rows[0] != self.columns or any(len(r) != len(self.columns) for r in rows[1:])):
                         raise ValueError('incompatible V6 CSV schema/records; existing file preserved')
                 else:
                     header = next(csv.reader([stream.readline().decode('utf-8-sig')], strict=True), [])
-                    if header != V6_CSV_COLUMNS:
+                    if header != self.columns:
                         raise ValueError('V6 CSV header changed; append refused')
                 stream.seek(0, os.SEEK_END)
                 offset = stream.tell()
@@ -83,7 +86,7 @@ class V6History:
                 buffer = io.StringIO(newline='')
                 writer = csv.writer(buffer)
                 if not offset:
-                    writer.writerow(V6_CSV_COLUMNS)
+                    writer.writerow(self.columns)
                 if row is not None:
                     writer.writerow(row)
                 payload = (b'\xef\xbb\xbf' if not offset else b'') + buffer.getvalue().encode('utf-8')
@@ -113,6 +116,9 @@ class V6History:
         if cache_seconds is not None and stages.get('cache_write_seconds') is not None:
             cache_seconds += stages['cache_write_seconds']  # Disjoint existing measurements, not RAG time.
         source_label = {'faq': 'FAQ', 'cache': 'Cache', 'rag': 'RAG + SD'}[source]
+        target_only = source == 'rag' and sd.get('final_generation_source') == 'target_greedy'
+        if target_only:
+            source_label = 'RAG + 3B Greedy'
         if source == 'rag' and sd.get('final_generation_source') == 'target_greedy_fallback':
             source_label = 'RAG + Target Greedy Fallback'
         row = [question, answer, source_label,
@@ -120,9 +126,9 @@ class V6History:
                cache_seconds,
                rag.get('retrieval_seconds') if source == 'rag' else None,
                sd.get('generation_seconds') if sd.get('used') else None,
-               sd.get('greedy_verification_seconds') if sd.get('used') else None,
+               sd.get('greedy_generation_seconds') if target_only else sd.get('greedy_verification_seconds') if sd.get('used') else None,
                stages.get('resource_validation_seconds'), total,
-               sd.get('output_token_count') if sd.get('used') else None]
+               sd.get('output_token_count') if sd.get('used') or target_only else None]
         row[3:11] = [seconds_text(value) for value in row[3:11]]
         self._write(request_id, row)
         return row
@@ -209,9 +215,9 @@ def create_app(config_path, run_dir=None):
     from experiments.baselines.rag_baseline.prompts import PROMPT_VERSION
     selected_prompt = config.get("prompt_version", PROMPT_VERSION)
     api_mode = ('integrated_speculative_sd_only' if config['speculative'].get('mode', 'verified') == 'sd_only'
-                else 'integrated_speculative')
+                else 'integrated_3b_only' if config['speculative'].get('mode') == '3b_only' else 'integrated_speculative')
     history_filename = ('v6_sd_only_chat_history.csv' if api_mode == 'integrated_speculative_sd_only'
-                        else 'v6_chat_history.csv')
+                        else 'v6_3b_only_chat_history.csv' if api_mode == 'integrated_3b_only' else 'v6_chat_history.csv')
 
     @asynccontextmanager
     async def lifespan(app):
@@ -221,7 +227,8 @@ def create_app(config_path, run_dir=None):
         state.status = "loading"
         state.closing = False
         state.records_path = None
-        state.v6_history = V6History(ROOT / 'experiments/results/api_logs' / history_filename)
+        state.v6_history = V6History(ROOT / 'experiments/results/api_logs' / history_filename,
+                                    THREE_B_CSV_COLUMNS if api_mode == 'integrated_3b_only' else None)
         if run_dir is not None:
             raw = Path(run_dir).expanduser()
             output = (raw if raw.is_absolute() else ROOT / raw).resolve()
@@ -317,6 +324,7 @@ def create_app(config_path, run_dir=None):
                                      "prompt_version": selected_prompt,
                                      "loaded_prompt_version": state.adapter.adapter.identity["prompt_version"] if ready else None,
                                      "greedy_verification_enabled": config['speculative']['verify_greedy'],
+                                     "speculative_decoding_enabled": config['speculative']['enabled'],
                                      "models_ready": ready, "busy": busy,
                                      "accepting_requests": ready and not busy})
 
@@ -438,7 +446,7 @@ def create_app(config_path, run_dir=None):
                 LOG.exception('request=%s V6 CSV write failed; recording not successful', request_id)
                 return failure(500, 'csv_recording_failed', request_id)
             LOG.info('\n問題: %s\n答案: %s\n回答來源: %s\n各階段耗時（秒）: %s\n總耗時（秒）: %s\nOutput Tokens: %s',
-                     row[0], row[1], row[2], dict(zip(V6_CSV_COLUMNS[3:10], row[3:10])), row[10], row[11])
+                     row[0], row[1], row[2], dict(zip(state.v6_history.columns[3:10], row[3:10])), row[10], row[11])
         return ChatResponse(answer=answer, success=True, request_id=request_id,
                             latency_seconds=time.perf_counter() - start, api_mode=api_mode,
                             answer_char_count=len(answer), exceeds_100_characters=len(answer)>100,

@@ -14,14 +14,18 @@ def validate_speculative(config):
     if not isinstance(options, dict) or set(options) - {'mode'} != {'enabled', 'draft_model', 'draft_tokens', 'verify_greedy'}:
         raise ValueError('invalid speculative configuration')
     mode = options.get('mode', 'verified')
-    if mode not in ('verified', 'sd_only') or options['enabled'] is not True:
-        raise ValueError('explicit enabled speculative mode must be verified or sd_only')
+    if mode not in ('verified', 'sd_only', '3b_only') or options['enabled'] is not (mode != '3b_only'):
+        raise ValueError('mode must be verified/sd_only with SD enabled, or explicit 3b_only with SD disabled')
     if options['verify_greedy'] is not (mode == 'verified'):
         raise ValueError('verified requires verify_greedy=true; explicit sd_only requires verify_greedy=false')
-    if not isinstance(options['draft_model'], str) or not options['draft_model'].strip():
-        raise ValueError('local 1B draft_model path required')
-    if type(options['draft_tokens']) is not int or options['draft_tokens'] < 1:
-        raise ValueError('positive integer draft_tokens required')
+    if mode == '3b_only':
+        if options['draft_model'] is not None or type(options['draft_tokens']) is not int or options['draft_tokens'] != 0:
+            raise ValueError('3b_only requires draft_model=null and draft_tokens=0; no Draft resources allowed')
+    else:
+        if not isinstance(options['draft_model'], str) or not options['draft_model'].strip():
+            raise ValueError('local 1B draft_model path required')
+        if type(options['draft_tokens']) is not int or options['draft_tokens'] < 1:
+            raise ValueError('positive integer draft_tokens required')
     if config.get('device') != 'cuda' or config.get('precision') not in ('fp16', 'bf16', 'fp32'):
         raise ValueError('SD candidate requires explicit CUDA and floating precision; no fallback')
     from experiments.baselines.rag_baseline.prompts import validate_prompt_version
@@ -47,11 +51,13 @@ class SpeculativeA0:
         self.base = A0Adapter(root, config)
         sd_config = dict(config, draft_model=self.options['draft_model'],
                          standard_draft_tokens=self.options['draft_tokens'])
-        self.engine = SDEngine(root, sd_config, with_draft=True, adapter=self.base)
+        self.engine = SDEngine(root, sd_config, with_draft=self.options.get('mode') != '3b_only', adapter=self.base)
         if config['precision'] == 'fp32':
             from experiments.algorithms.speculative_decoding.numerics import bind
             bind(self.engine)
-        self.paths = dict(self.base.paths, draft_model=self.engine.draft_path)
+        self.paths = dict(self.base.paths)
+        if self.engine.draft_path is not None:
+            self.paths['draft_model'] = self.engine.draft_path
         self.identity = dict(self.base.identity, speculative=self.engine.identity,
                              speculative_mode=self.options.get('mode', 'verified'),
                              greedy_verification_enabled=self.options['verify_greedy'],
@@ -74,8 +80,10 @@ class SpeculativeA0:
         from experiments.baselines.rag_baseline.prompts import encode_prompt
         inputs = encode_prompt(self.engine.tokenizer, prompt, return_tensors='pt')
         count = inputs['input_ids'].shape[1]
-        limit = min(self.engine.target.config.max_position_embeddings,
-                    self.engine.draft.config.max_position_embeddings)
+        limits = [self.engine.target.config.max_position_embeddings]
+        if self.engine.draft is not None:
+            limits.append(self.engine.draft.config.max_position_embeddings)
+        limit = min(limits)
         if count > self.config['max_input_tokens'] or count + self.config['max_new_tokens'] > limit:
             raise ValueError('full prompt has too many tokens for Target/Draft; no truncation allowed')
         inputs = {k: v.to(self.config['device']) for k, v in inputs.items()}
@@ -87,6 +95,22 @@ class SpeculativeA0:
                     'input_token_count': count, 'prompt_identity': fingerprint(inputs['input_ids'][0].tolist()),
                     'retrieval_identity': None, 'retrieval_seconds': None,
                     'prompt_and_tokenization_seconds': tokenization, 'shared_preparation_seconds': tokenization}
+        if self.options.get('mode') == '3b_only':
+            greedy = self.engine.generate(snapshot, inputs, 'SD0', None, 0, False, self.config['seed'])
+            if not isinstance(greedy['output_text'], str) or not greedy['output_text'].strip():
+                raise ValueError('Target Greedy generation returned an empty answer')
+            self.last = dict(unused_statistics(), generation_mode=greedy['generation_mode'],
+                             target_model=str(self.base.paths['model']), draft_model=None,
+                             final_generation_source='target_greedy', greedy_verification_enabled=False,
+                             generation_seconds=None, greedy_verification_seconds=None,
+                             greedy_generation_seconds=greedy['generation_seconds'],
+                             lossless_status='not_applicable_3b_only', token_mismatch=None, paired_greedy=None,
+                             target_forward_calls=greedy['forward_calls']['target'], draft_forward_calls=0,
+                             output_token_count=greedy['generated_token_count'], output_token_ids=greedy['output_token_ids'],
+                             stop_reason=greedy['stop_reason'], truncated=greedy['reached_token_limit'],
+                             tokens_per_second=greedy['tokens_per_second'], raw_generation=greedy,
+                             total_generation_seconds=time.perf_counter()-start)
+            return greedy['output_text']
         sd = self.engine.generate(snapshot, inputs, 'SD2-1', self.options['draft_tokens'], 0, False, self.config['seed'])
         self.last = {'used': True, 'generation_mode': sd['generation_mode'],
                      'target_model': str(self.base.paths['model']), 'draft_model': str(self.engine.draft_path),

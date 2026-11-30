@@ -24,10 +24,18 @@ HISTORY_HEADER = ['問題', '答案', '回答來源', 'Embedding 耗時（秒）
 HEADER = ['問題分類'] + HISTORY_HEADER
 VERIFIED_API = 'integrated_speculative'
 SD_ONLY_API = 'integrated_speculative_sd_only'
+THREE_B_API = 'integrated_3b_only'
+THREE_B_HISTORY_HEADER = list(HISTORY_HEADER)
+THREE_B_HISTORY_HEADER[8] = 'Greedy 生成耗時（秒）'
 
 
-def run_paths(sd_only=False):
+def run_paths(sd_only=False, three_b_only=False):
     """Keep original defaults; SD Only has its own CSV, checkpoint and lock."""
+    if sd_only and three_b_only:
+        raise ValueError('SD Only 與 3B Only 不可同時選取')
+    if three_b_only:
+        return (THREE_B_API, ROOT/'tests/results/v6_3b_only_test_results.csv',
+                ROOT/'experiments/results/api_logs/v6_3b_only_chat_history.csv')
     if sd_only:
         return (SD_ONLY_API, ROOT/'tests/results/v6_sd_only_test_results.csv',
                 ROOT/'experiments/results/api_logs/v6_sd_only_chat_history.csv')
@@ -41,6 +49,30 @@ def check_health(health, api_mode):
         raise ValueError('V6 API 未 ready、仍忙碌或模式不符；預期 ' + api_mode)
     if api_mode == SD_ONLY_API and health.get('greedy_verification_enabled') is not False:
         raise ValueError('SD Only API 必須明確顯示 greedy_verification_enabled=false')
+    if api_mode == THREE_B_API and (health.get('greedy_verification_enabled') is not False
+                                   or health.get('speculative_decoding_enabled') is not False):
+        raise ValueError('3B Only 必須明確關閉 SD 與額外 Greedy 驗證')
+
+
+def check_3b_only_response(response):
+    if response.get('api_mode') != THREE_B_API:
+        raise ValueError('回應模式不是 3B Only')
+    if response.get('answer_source') == 'rag':
+        generation = response.get('speculative') or {}
+        seconds = generation.get('greedy_generation_seconds')
+        if (generation.get('used') is not False or generation.get('final_generation_source') != 'target_greedy'
+                or generation.get('generation_mode') != 'greedy_search' or generation.get('draft_model') is not None
+                or generation.get('draft_forward_calls') != 0 or generation.get('greedy_verification_enabled') is not False
+                or generation.get('generation_seconds') is not None or generation.get('greedy_verification_seconds') is not None
+                or type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0):
+            raise ValueError('3B Only 必須只有一次 Target Greedy 與實際生成耗時，不能包含 SD 或 Draft')
+
+
+def check_3b_only_record(row):
+    if row[7] != '' or row[2] == 'RAG + Target Greedy Fallback':
+        raise ValueError('3B Only 不應記錄 SD 耗時或備援來源')
+    if row[2] not in ('FAQ', 'Cache') and (row[2] != 'RAG + 3B Greedy' or row[8] == '' or row[11] == ''):
+        raise ValueError('3B Only 必須保留 Greedy 生成耗時及 Output Tokens')
 
 
 def check_sd_only_response(response):
@@ -102,7 +134,7 @@ def read_csv(path, header):
 
 
 def validate_record(row):
-    if len(row) != 12 or not row[0].strip() or not row[1].strip() or row[2] not in ('FAQ', 'Cache', 'RAG + SD', 'RAG + Target Greedy Fallback'):
+    if len(row) != 12 or not row[0].strip() or not row[1].strip() or row[2] not in ('FAQ', 'Cache', 'RAG + SD', 'RAG + Target Greedy Fallback', 'RAG + 3B Greedy'):
         raise ValueError('不完整或不成功的歷史紀錄')
     for value in row[3:]:
         if value and (not math.isfinite(float(value)) or float(value) < 0):
@@ -159,8 +191,10 @@ def exclusive(path):
 
 def run(plan, output, history, base_url, timeout=180, resume=False, restart=False,
         retry_uncertain=False, client=http_json, references=None, api_mode=VERIFIED_API):
-    if api_mode not in (VERIFIED_API, SD_ONLY_API):
+    if api_mode not in (VERIFIED_API, SD_ONLY_API, THREE_B_API):
         raise ValueError('不支援的 API 模式')
+    history_header = THREE_B_HISTORY_HEADER if api_mode == THREE_B_API else HISTORY_HEADER
+    result_header = ['問題分類'] + history_header
     if references is not None and [(r['category'], r['question']) for r in references] != list(plan):
         raise ValueError('參考資料與執行題目不符')
     output, history = Path(output).resolve(), Path(history).resolve()
@@ -169,7 +203,7 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
     if resume and restart:
         raise ValueError('resume 與 restart 不可同時使用')
     preflight = None
-    if api_mode == SD_ONLY_API:
+    if api_mode in (SD_ONLY_API, THREE_B_API):
         # Refuse a wrong server before creating or overwriting SD Only results.
         preflight = client(base_url, 'GET', '/health', min(timeout, 15))
         check_health(preflight, api_mode)
@@ -186,7 +220,7 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
             print('警告：重測會覆寫本執行器結果，但不會清空 API Cache 或歷史；不是 Cold Cache 測試。', flush=True)
         if resume:
             print('續跑只驗證題目與結果前綴；無法確認 API 是否曾重啟或 Cache 是否曾被其他用戶改變。', flush=True)
-            saved = read_csv(output, HEADER)
+            saved = read_csv(output, result_header)
             state = json.loads(state_path.read_text(encoding='utf-8'))
             # Checkpoints written before mode selection existed belong only to the original API.
             if any(state.get(k, VERIFIED_API if k == 'api_mode' else None) != v for k, v in expected.items()):
@@ -197,6 +231,8 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
                 if row[:2] != list(plan[i]):
                     raise ValueError('續跑問題分類或順序不符，第 %d 筆' % (i+1))
                 validate_record(row[1:])
+                if api_mode == THREE_B_API:
+                    check_3b_only_record(row[1:])
                 if api_mode == SD_ONLY_API and (row[9] != '' or row[3] == 'RAG + Target Greedy Fallback'):
                     raise ValueError('SD Only 續跑資料含 Greedy 耗時或備援來源，拒絕混用')
             pending = state.get('pending')
@@ -214,7 +250,7 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
                 raise ValueError('已有檢查點但缺少結果，請檢查或使用 --restart')
             saved, state = [], dict(expected, pending=None)
             with output.open('w' if restart else 'x', encoding='utf-8-sig', newline='') as stream:
-                csv.writer(stream).writerow(HEADER)
+                csv.writer(stream).writerow(result_header)
                 stream.flush()
                 os.fsync(stream.fileno())
         state['api_mode'] = api_mode
@@ -228,7 +264,7 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
             writer = csv.writer(stream)
             for index in range(len(saved), len(plan)):
                 category, question = plan[index]
-                before = read_csv(history, HISTORY_HEADER)
+                before = read_csv(history, history_header)
                 state['pending'] = index
                 write_state(state_path, state)  # Must precede sending the non-idempotent POST.
                 try:
@@ -237,17 +273,23 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
                         raise ValueError('API 問答失敗: ' + str(response.get('error')))
                     if api_mode == SD_ONLY_API:
                         check_sd_only_response(response)
+                    if api_mode == THREE_B_API:
+                        check_3b_only_response(response)
                     answer = response.get('answer')
                     if not isinstance(answer, str) or not answer.strip() or not response.get('request_id'):
                         raise ValueError('API 成功回應不完整')
-                    after = read_csv(history, HISTORY_HEADER)
+                    after = read_csv(history, history_header)
                     if len(after) != len(before)+1 or after[:-1] != before:
                         raise ValueError('歷史 CSV 未恰好追加一筆或有其他請求，拒絕配對')
                     row = after[-1]
                     source = {'faq': 'FAQ', 'cache': 'Cache', 'rag': 'RAG + SD'}.get(response.get('answer_source'))
                     if response.get('answer_source') == 'rag' and (response.get('speculative') or {}).get('final_generation_source') == 'target_greedy_fallback':
                         source = 'RAG + Target Greedy Fallback'
+                    if api_mode == THREE_B_API and response.get('answer_source') == 'rag':
+                        source = 'RAG + 3B Greedy'
                     validate_record(row)
+                    if api_mode == THREE_B_API:
+                        check_3b_only_record(row)
                     if api_mode == SD_ONLY_API and row[8] != '':
                         raise ValueError('SD Only 歷史 CSV 的 Greedy 耗時必須留空，不得為0或其他數值')
                     if row[:3] != [question, answer, source]:
@@ -289,7 +331,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument('--base-url', default='http://127.0.0.1:8000')
     parser.add_argument('--category', choices=list('ABCDEF'))
-    parser.add_argument('--sd-only', action='store_true', help='要求 SD Only API，使用獨立結果及續跑檔')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--sd-only', action='store_true', help='要求 SD Only API，使用獨立結果及續跑檔')
+    mode.add_argument('--3b-only', dest='three_b_only', action='store_true', help='要求 3B Only API，使用獨立結果及續跑檔')
     parser.add_argument('--history-file', type=Path, default=None,
                         help='API 實際歷史 CSV；遠端 API 必須提供可讀取的共用路徑')
     parser.add_argument('--timeout', type=float, default=180)
@@ -301,7 +345,7 @@ def main():
     if not math.isfinite(args.timeout) or args.timeout <= 0 or (args.retry_uncertain and not args.resume):
         parser.error('timeout 必須為正數；retry-uncertain 必須搭配 resume')
     try:
-        api_mode, output, history = run_paths(args.sd_only)
+        api_mode, output, history = run_paths(args.sd_only, args.three_b_only)
         run(questions(ROOT/'tests/questions', args.category), output,
             args.history_file if args.history_file is not None else history,
             args.base_url, args.timeout, args.resume, args.restart, args.retry_uncertain,
