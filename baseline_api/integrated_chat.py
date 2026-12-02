@@ -23,15 +23,23 @@ def load_config(path):
             or config['cache'].get('acceptance_mode') != 'experimental'
             or not config['cache'].get('auto_write') or config['cache']['threshold'] != 0.9):
         raise ValueError('integrated candidate requires baseline_senior, experimental FAQ/cache, 0.9 thresholds and FAQ margin 0.05')
-    from .speculative import validate_speculative
-    validate_speculative(config)
+    if 'cloud' in config:
+        from .cloud import validate_cloud
+        validate_cloud(config)
+    else:
+        from .speculative import validate_speculative
+        validate_speculative(config)
     return config
 
 
 class IntegratedQA:
     def __init__(self, root, config):
-        from .speculative import SpeculativeA0
-        self.adapter = SpeculativeA0(root, config)
+        if 'cloud' in config:
+            from .cloud import create_cloud_adapter
+            self.adapter = create_cloud_adapter(root, config)
+        else:
+            from .speculative import SpeculativeA0
+            self.adapter = SpeculativeA0(root, config)
         self.faq = FAQFallback(root, config, self.adapter)
         faq_identity = self.faq.identity['faq']
         hashes = dict(faq_identity['input_sha256'])
@@ -64,6 +72,13 @@ class IntegratedQA:
             for name, value in cache_detail['timings'].items():
                 timing[name] = timing.get(name, 0.) + value
         speculative = {}
+        if 'cloud' in self.adapter.config:
+            speculative['cloud'] = {'provider': self.adapter.config['cloud']['provider'],
+                                    'model': self.adapter.config['cloud']['model'], 'request_seconds': None,
+                                    'output_token_count': None}
+            if source == 'rag':
+                speculative['cloud'].update(cache_detail['rag_detail']['cloud'])
+            timing['cloud_request_seconds'] = speculative['cloud']['request_seconds']
         if 'speculative' in self.adapter.config:
             from .speculative import unused_statistics
             speculative['speculative'] = ((cache_detail.get('rag_detail') or {}).get('speculative')

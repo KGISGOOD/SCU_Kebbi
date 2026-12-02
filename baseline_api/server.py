@@ -24,6 +24,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StrictStr
 from baseline_api.timing_output import seconds_text, timing_json, executed_stage_timings
+from baseline_api.cloud import CloudError
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +35,8 @@ V6_CSV_COLUMNS = ['問題', '答案', '回答來源', 'Embedding 耗時（秒）
                   'Greedy 驗證耗時（秒）', '資源驗證耗時（秒）', '總耗時（秒）', 'Output Tokens']
 THREE_B_CSV_COLUMNS = list(V6_CSV_COLUMNS)
 THREE_B_CSV_COLUMNS[8] = 'Greedy 生成耗時（秒）'
+CLOUD_CSV_COLUMNS = list(V6_CSV_COLUMNS)
+CLOUD_CSV_COLUMNS[7] = 'Cloud API 請求耗時（秒）'
 _CSV_LOCK = threading.Lock()
 
 
@@ -111,6 +114,7 @@ class V6History:
         stages = detail['timings']
         source = detail['answer_source']
         sd = detail.get('speculative') or {}
+        cloud = detail.get('cloud')
         rag = (detail.get('cache') or {}).get('rag_detail') or {}
         cache_seconds = stages.get('cache_lookup_seconds') if detail.get('cache') is not None else None
         if cache_seconds is not None and stages.get('cache_write_seconds') is not None:
@@ -121,6 +125,8 @@ class V6History:
             source_label = 'RAG + 3B Greedy'
         if source == 'rag' and sd.get('final_generation_source') == 'target_greedy_fallback':
             source_label = 'RAG + Target Greedy Fallback'
+        if source == 'rag' and cloud is not None:
+            source_label = 'RAG + Cloud API'
         row = [question, answer, source_label,
                stages.get('embedding_seconds'), stages.get('faq_seconds'),
                cache_seconds,
@@ -129,6 +135,8 @@ class V6History:
                sd.get('greedy_generation_seconds') if target_only else sd.get('greedy_verification_seconds') if sd.get('used') else None,
                stages.get('resource_validation_seconds'), total,
                sd.get('output_token_count') if sd.get('used') or target_only else None]
+        if source == 'rag' and cloud is not None:
+            row[7], row[11] = cloud.get('request_seconds'), cloud.get('output_token_count')
         row[3:11] = [seconds_text(value) for value in row[3:11]]
         self._write(request_id, row)
         return row
@@ -171,6 +179,7 @@ class ChatResponse(BaseModel):
     answer_verification: Optional[str] = None
     stage_timings: Optional[dict] = None
     speculative: Optional[dict] = None
+    cloud: Optional[dict] = None
     answer_char_count: Optional[int] = None
     exceeds_100_characters: Optional[bool] = None
 
@@ -181,14 +190,16 @@ def load_settings(config_path):
     config = json.loads(path.read_text(encoding="utf-8-sig"))
     expected = {"model", "bge", "knowledge_index", "device", "precision", "seed",
                 "max_input_tokens", "max_new_tokens", "request_timeout_seconds"}
-    if not isinstance(config, dict) or set(config) != expected | {"prompt_version", "faq", "cache", "speculative"}:
+    cloud_mode = isinstance(config, dict) and 'cloud' in config
+    schema = (expected - {'model'} | {'cloud'}) if cloud_mode else expected | {'speculative'}
+    if not isinstance(config, dict) or set(config) != schema | {"prompt_version", "faq", "cache"}:
         raise ValueError("V6 requires the complete integrated_baseline_v1.experimental.speculative.json schema")
     from experiments.baselines.rag_baseline.prompts import PROMPT_VERSION, validate_prompt_version
     validate_prompt_version(config.get("prompt_version", PROMPT_VERSION))
     from baseline_api.integrated_chat import load_config
     if load_config(path) != config:
         raise ValueError('API config changed during validation')
-    for key in ("model", "bge", "knowledge_index"):
+    for key in (("bge", "knowledge_index") if cloud_mode else ("model", "bge", "knowledge_index")):
         if not isinstance(config[key], str) or not config[key].strip():
             raise ValueError("explicit local resource path required: " + key)
     for key in ("seed", "max_input_tokens", "max_new_tokens"):
@@ -214,9 +225,12 @@ def create_app(config_path, run_dir=None):
     config = load_settings(config_path)
     from experiments.baselines.rag_baseline.prompts import PROMPT_VERSION
     selected_prompt = config.get("prompt_version", PROMPT_VERSION)
-    api_mode = ('integrated_speculative_sd_only' if config['speculative'].get('mode', 'verified') == 'sd_only'
+    cloud_mode = 'cloud' in config
+    api_mode = ('integrated_cloud' if cloud_mode else
+                'integrated_speculative_sd_only' if config['speculative'].get('mode', 'verified') == 'sd_only'
                 else 'integrated_3b_only' if config['speculative'].get('mode') == '3b_only' else 'integrated_speculative')
-    history_filename = ('v6_sd_only_chat_history.csv' if api_mode == 'integrated_speculative_sd_only'
+    history_filename = ('v6_cloud_chat_history.csv' if cloud_mode else
+                        'v6_sd_only_chat_history.csv' if api_mode == 'integrated_speculative_sd_only'
                         else 'v6_3b_only_chat_history.csv' if api_mode == 'integrated_3b_only' else 'v6_chat_history.csv')
 
     @asynccontextmanager
@@ -228,7 +242,7 @@ def create_app(config_path, run_dir=None):
         state.closing = False
         state.records_path = None
         state.v6_history = V6History(ROOT / 'experiments/results/api_logs' / history_filename,
-                                    THREE_B_CSV_COLUMNS if api_mode == 'integrated_3b_only' else None)
+                                    CLOUD_CSV_COLUMNS if cloud_mode else THREE_B_CSV_COLUMNS if api_mode == 'integrated_3b_only' else None)
         if run_dir is not None:
             raw = Path(run_dir).expanduser()
             output = (raw if raw.is_absolute() else ROOT / raw).resolve()
@@ -323,8 +337,12 @@ def create_app(config_path, run_dir=None):
                             content={"service": "a0_baseline", "status": state.status, "api_mode": api_mode,
                                      "prompt_version": selected_prompt,
                                      "loaded_prompt_version": state.adapter.adapter.identity["prompt_version"] if ready else None,
-                                     "greedy_verification_enabled": config['speculative']['verify_greedy'],
-                                     "speculative_decoding_enabled": config['speculative']['enabled'],
+                                     "greedy_verification_enabled": config.get('speculative', {}).get('verify_greedy', False),
+                                     "speculative_decoding_enabled": config.get('speculative', {}).get('enabled', False),
+                                     **({'provider': config['cloud']['provider'], 'model': config['cloud']['model'],
+                                         'api_key_configured': bool(os.environ.get(
+                                             {'groq': 'GROQ_API_KEY', 'nvidia': 'NVIDIA_API_KEY'}[config['cloud']['provider']], '').strip())}
+                                        if cloud_mode else {}),
                                      "models_ready": ready, "busy": busy,
                                      "accepting_requests": ready and not busy})
 
@@ -413,8 +431,8 @@ def create_app(config_path, run_dir=None):
                 LOG.warning("request=%s cancelled during API shutdown", request_id)
             except InputRejected:
                 LOG.warning("request=%s rejected by A0 input guard", request_id, exc_info=True)
-            except Exception:
-                if not state.closing:
+            except Exception as exc:
+                if not state.closing and not isinstance(exc, CloudError):
                     state.status = "failed"  # OOM/device faults require explicit restart.
                 LOG.exception("request=%s inference_failed", request_id)
             finally:
@@ -430,6 +448,8 @@ def create_app(config_path, run_dir=None):
             answer, timings = future.result()
         except InputRejected:
             return failure(422, "input_limit_exceeded", request_id)
+        except CloudError as exc:
+            return failure(exc.status, exc.code, request_id)
         except Exception:
             return failure(500, "inference_failed", request_id)
         routing = {key: timings.get(key) for key in ('answer_source', 'faq_top1_score', 'faq_top2_score',
@@ -445,12 +465,16 @@ def create_app(config_path, run_dir=None):
             except Exception:
                 LOG.exception('request=%s V6 CSV write failed; recording not successful', request_id)
                 return failure(500, 'csv_recording_failed', request_id)
+            if cloud_mode:
+                LOG.info('Cloud provider=%s model=%s request_seconds=%s', config['cloud']['provider'],
+                         config['cloud']['model'], seconds_text((timings.get('cloud') or {}).get('request_seconds')))
             LOG.info('\n問題: %s\n答案: %s\n回答來源: %s\n各階段耗時（秒）: %s\n總耗時（秒）: %s\nOutput Tokens: %s',
                      row[0], row[1], row[2], dict(zip(state.v6_history.columns[3:10], row[3:10])), row[10], row[11])
         return ChatResponse(answer=answer, success=True, request_id=request_id,
                             latency_seconds=time.perf_counter() - start, api_mode=api_mode,
                             answer_char_count=len(answer), exceeds_100_characters=len(answer)>100,
                             speculative=timings.get('speculative'),
+                            cloud=timings.get('cloud'),
                             stage_timings=executed_stage_timings(timings), **routing)
 
     return app

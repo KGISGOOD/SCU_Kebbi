@@ -89,7 +89,16 @@ def interact(base_url, timeout):
         print(result['answer'])  # Preserve the complete server answer verbatim.
         metadata = []
         if isinstance(result.get('answer_source'), str):
-            metadata.append('來源：' + result['answer_source'])
+            source = result['answer_source']
+            if source == 'rag' and result.get('cloud'):
+                source = 'RAG＋Cloud API'
+            metadata.append('來源：' + source)
+        cloud = result.get('cloud') or {}
+        if cloud:
+            metadata.append('模型：%s / %s' % (cloud.get('provider'), cloud.get('model')))
+            request_seconds = cloud.get('request_seconds')
+            if type(request_seconds) in (int, float) and math.isfinite(request_seconds):
+                metadata.append('Cloud API：%.4f 秒' % request_seconds)
         seconds = result.get('latency_seconds')
         if type(seconds) in (int, float) and math.isfinite(seconds) and seconds >= 0:
             metadata.append('API 耗時：%.4f 秒' % seconds)

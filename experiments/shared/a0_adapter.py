@@ -47,7 +47,7 @@ def measured(function, *args, **kwargs):
 
 
 class A0Adapter:
-    def __init__(self, root, config):
+    def __init__(self, root, config, *, llm_factory=None):
         # Set before importing Hugging Face. Explicit local_files_only is also
         # used below, so failure never falls back to network model retrieval.
         os.environ["HF_HUB_OFFLINE"] = "1"
@@ -55,13 +55,13 @@ class A0Adapter:
         os.environ["HF_DATASETS_OFFLINE"] = "1"
         self.root, self.config = Path(root).resolve(), dict(config)
         paths = {}
-        for name in ("model", "bge", "knowledge_index"):
+        for name in (("model", "bge", "knowledge_index") if llm_factory is None else ("bge", "knowledge_index")):
             raw = Path(config[name]).expanduser()
             path = (raw if raw.is_absolute() else self.root / raw).resolve()
             if not path.is_dir():
                 raise ValueError(f"{name}: existing LOCAL directory required: {path}")
             paths[name] = path
-        for name in ("model", "bge"):
+        for name in (("model", "bge") if llm_factory is None else ("bge",)):
             if not (paths[name] / "config.json").is_file():
                 raise ValueError(f"{name}: config.json missing; do not pass a hub ID")
         for name in ("index.faiss", "index.pkl"):
@@ -108,23 +108,27 @@ class A0Adapter:
                 or set(store.index_to_docstore_id) != set(range(store.index.ntotal))
                 or set(store.index_to_docstore_id.values()) != set(range(len(store.docstore)))):
             raise ValueError("A0 index metric/dimension/document count/mapping invalid")
-        # Existing index.pkl is trusted project input, never an uploaded pickle.
-        self.llm = LLMLoader.__new__(LLMLoader)
-        llm = self.llm
-        llm.model_id, llm.device, llm.torch_dtype = str(paths["model"]), device, dtype
-        llm.max_new_tokens = config["max_new_tokens"]
-        llm.strict_max_input_tokens = config.get("max_input_tokens", 2048)
-        llm.temperature, llm.top_p, llm.do_sample, llm.repetition_penalty = 1.0, 1.0, False, 1.0
-        llm.tokenizer = AutoTokenizer.from_pretrained(str(paths["model"]), local_files_only=True,
-                                                     trust_remote_code=False, use_fast=True)
-        if llm.tokenizer.pad_token is None:
-            llm.tokenizer.pad_token = llm.tokenizer.eos_token
-        llm.model = AutoModelForCausalLM.from_pretrained(str(paths["model"]), local_files_only=True,
-                                                       trust_remote_code=False, torch_dtype=dtype)
-        llm.model.to(device).eval()
-        if (type(llm.strict_max_input_tokens) is not int or llm.strict_max_input_tokens <= 0
-                or llm.strict_max_input_tokens + llm.max_new_tokens > llm.model.config.max_position_embeddings):
-            raise ValueError("A0 full input budget plus generation exceeds model context window")
+        if llm_factory is not None:
+            self.llm = llm_factory(config)
+            llm = self.llm
+        else:
+            # Existing index.pkl is trusted project input, never an uploaded pickle.
+            self.llm = LLMLoader.__new__(LLMLoader)
+            llm = self.llm
+            llm.model_id, llm.device, llm.torch_dtype = str(paths["model"]), device, dtype
+            llm.max_new_tokens = config["max_new_tokens"]
+            llm.strict_max_input_tokens = config.get("max_input_tokens", 2048)
+            llm.temperature, llm.top_p, llm.do_sample, llm.repetition_penalty = 1.0, 1.0, False, 1.0
+            llm.tokenizer = AutoTokenizer.from_pretrained(str(paths["model"]), local_files_only=True,
+                                                         trust_remote_code=False, use_fast=True)
+            if llm.tokenizer.pad_token is None:
+                llm.tokenizer.pad_token = llm.tokenizer.eos_token
+            llm.model = AutoModelForCausalLM.from_pretrained(str(paths["model"]), local_files_only=True,
+                                                           trust_remote_code=False, torch_dtype=dtype)
+            llm.model.to(device).eval()
+            if (type(llm.strict_max_input_tokens) is not int or llm.strict_max_input_tokens <= 0
+                    or llm.strict_max_input_tokens + llm.max_new_tokens > llm.model.config.max_position_embeddings):
+                raise ValueError("A0 full input budget plus generation exceeds model context window")
         torch.manual_seed(config["seed"])
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(config["seed"])
@@ -144,12 +148,18 @@ class A0Adapter:
             "packages": {p: importlib.metadata.version(p) for p in
                          ("torch", "transformers", "sentence-transformers", "numpy", "langchain-core")},
             "faiss_version": getattr(faiss, "__version__", "unknown"),
+            **({"cloud": llm.identity} if llm_factory is not None else {
             "model_config": llm.model.config.to_dict(),
             "generation_config": llm.model.generation_config.to_dict(),
             "tokenizer": {"bos_token_id": llm.tokenizer.bos_token_id,
                           "eos_token_id": llm.tokenizer.eos_token_id,
                           "pad_token_id": llm.tokenizer.pad_token_id},
+            }),
         }
+        if llm_factory is not None:
+            # Remote generation is governed by the explicitly sent API options,
+            # not by the local Target's precision/seed/greedy defaults.
+            self.identity['generation'] = dict(llm.identity, top_k=5)
 
     def code_hash(self):
         from experiments.shared.identity import fingerprint
@@ -184,6 +194,9 @@ class A0Adapter:
         else:
             (docs, scores), retrieval = measured(self.pipeline.retrieve, query, query_vector=query_vector)
         def prepare():
+            if hasattr(self.llm, 'prepare_prompt'):
+                return self.llm.prepare_prompt(create_context_from_documents(docs), query,
+                                               self.pipeline.prompt_version), None
             prompt = build_prompt(create_context_from_documents(docs), query,
                                   prompt_version=self.pipeline.prompt_version, tokenizer=self.llm.tokenizer)
             tokens = encode_prompt(self.llm.tokenizer, prompt)["input_ids"]
@@ -194,8 +207,12 @@ class A0Adapter:
             return prompt, len(tokens)
         (prompt, input_tokens), preparation = measured(prepare)
         answer, generation = measured(self.pipeline.generate_answer, query, docs, prepared_prompt=prompt)
-        return answer, {"retrieval_seconds": retrieval, "prompt_check_seconds": preparation,
+        detail = {"retrieval_seconds": retrieval, "prompt_check_seconds": preparation,
                         "generation_seconds": generation, "input_tokens": input_tokens,
                         "documents": [{"rank": i, "score": float(score),
                                        "metadata": doc.metadata, "content": doc.page_content}
                                       for i, (doc, score) in enumerate(zip(docs, scores), 1)]}
+        if hasattr(self.llm, 'prepare_prompt'):
+            detail.update(cloud=dict(self.llm.last), truncated=self.llm.last['truncated'],
+                          stop_reason=self.llm.last['finish_reason'])
+        return answer, detail
