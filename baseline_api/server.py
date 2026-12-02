@@ -229,7 +229,8 @@ def create_app(config_path, run_dir=None):
     api_mode = ('integrated_cloud' if cloud_mode else
                 'integrated_speculative_sd_only' if config['speculative'].get('mode', 'verified') == 'sd_only'
                 else 'integrated_3b_only' if config['speculative'].get('mode') == '3b_only' else 'integrated_speculative')
-    history_filename = ('v6_cloud_chat_history.csv' if cloud_mode else
+    history_filename = ('v6_nvidia_chat_history.csv' if cloud_mode and config['cloud']['provider'] == 'nvidia' else
+                        'v6_cloud_chat_history.csv' if cloud_mode else
                         'v6_sd_only_chat_history.csv' if api_mode == 'integrated_speculative_sd_only'
                         else 'v6_3b_only_chat_history.csv' if api_mode == 'integrated_3b_only' else 'v6_chat_history.csv')
 

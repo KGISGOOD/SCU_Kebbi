@@ -67,7 +67,7 @@ class GroqReasoningTests(unittest.TestCase):
             bad=deepcopy(self.config)
             bad['cloud']['generation']['reasoning_effort']=value
             with self.subTest(value=value),self.assertRaises(ValueError):cloud.validate_cloud(bad)
-        for provider,model in [('nvidia','openai/gpt-oss-20b'),('groq','llama-3.3-70b-versatile'),
+        for provider,model in [('nvidia','meta/llama-3.1-8b-instruct'),('groq','llama-3.3-70b-versatile'),
                                ('groq','openai/gpt-oss-20b-unknown')]:
             bad=deepcopy(self.config)
             bad['cloud'].update(provider=provider,model=model)

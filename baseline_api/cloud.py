@@ -15,6 +15,9 @@ import urllib.request
 
 PROVIDERS = {'groq': 'GROQ_API_KEY', 'nvidia': 'NVIDIA_API_KEY'}
 GROQ_GPT_OSS_MODELS = {'openai/gpt-oss-20b', 'openai/gpt-oss-120b'}
+# NVIDIA's model-specific NIM references document this same parameter for these
+# two models. This is NOT a blanket permission for other NVIDIA reasoning models.
+NVIDIA_REASONING_MODELS = {'openai/gpt-oss-20b', 'openai/gpt-oss-120b'}
 LOG = logging.getLogger('baseline_api.cloud')
 REQUEST_HEADERS = {'Content-Type': 'application/json', 'Accept': 'application/json',
                    'User-Agent': 'SCU-Kebbi-V6/1.0'}
@@ -121,12 +124,13 @@ def validate_cloud(config):
     params = options['generation']
     # Only a small common, explicit API subset. Never silently remove unsupported parameters.
     if not isinstance(params, dict) or set(params) - {'reasoning_effort'} != {'temperature', 'top_p'}:
-        raise ValueError('Cloud generation requires temperature/top_p; only Groq GPT-OSS may also set reasoning_effort')
+        raise ValueError('Cloud generation requires temperature/top_p; documented GPT-OSS endpoints may also set reasoning_effort')
     if 'reasoning_effort' in params:
-        if options['provider'] != 'groq' or options['model'] not in GROQ_GPT_OSS_MODELS:
-            raise ValueError('reasoning_effort is supported here only for Groq openai/gpt-oss-20b or openai/gpt-oss-120b')
+        allowed = {'groq': GROQ_GPT_OSS_MODELS, 'nvidia': NVIDIA_REASONING_MODELS}
+        if options['model'] not in allowed[options['provider']]:
+            raise ValueError('reasoning_effort requires a documented Groq/NVIDIA openai/gpt-oss-20b or openai/gpt-oss-120b endpoint')
         if params['reasoning_effort'] not in ('low', 'medium', 'high'):
-            raise ValueError('Groq GPT-OSS reasoning_effort must be low, medium or high')
+            raise ValueError('GPT-OSS reasoning_effort must be low, medium or high')
     for key, lower, upper in [('temperature', 0, 1), ('top_p', 0, 1)]:
         value = params[key]
         if type(value) not in (int, float) or not math.isfinite(value) or not lower <= value <= upper or (key == 'top_p' and value == 0):
@@ -240,7 +244,7 @@ class CloudLLM:
             reasoning = details.get('reasoning_tokens') if isinstance(details, dict) else None
             reasoning = reasoning if type(reasoning) is int and reasoning >= 0 else None
             if not isinstance(answer, str) or not answer.strip():
-                if self.options['provider'] == 'groq':
+                if self.options['provider'] in ('groq', 'nvidia'):
                     # Provider fields are untrusted: only numeric usage and known
                     # stop labels are safe. Never log message/reasoning/raw usage.
                     diagnostic = {
@@ -251,7 +255,7 @@ class CloudLLM:
                                          else None if finish is None else 'unrecognized',
                         'completion_tokens': tokens if type(tokens) is int and tokens >= 0 else None,
                         'reasoning_tokens': reasoning,
-                        'max_completion_tokens': payload[token_key],
+                        token_key: payload[token_key],
                         'reasoning_effort': params.get('reasoning_effort'),
                     }
                     LOG.warning('Cloud empty answer: %s', json.dumps(diagnostic, ensure_ascii=False))
