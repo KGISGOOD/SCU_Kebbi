@@ -249,6 +249,100 @@ class CloudTests(unittest.TestCase):
         with self.assertRaises(cloud.CloudError):self.llm.generate(self.messages())
         self.llm.opener.open.assert_called_once()
 
+    def test_groq_request_url_headers_model_parameters_and_process_environment(self):
+        self.llm.options['model']='openai/gpt-oss-20b'
+        with patch.dict(os.environ,{'GROQ_API_KEY':'  mock-process-key  '}):
+            self.llm.generate(self.messages())
+        request=self.llm.opener.open.call_args.args[0]
+        headers={k.lower():v for k,v in request.header_items()}
+        self.assertEqual(request.full_url,'https://api.groq.com/openai/v1/chat/completions')
+        self.assertEqual(request.get_method(),'POST')
+        self.assertEqual(headers['authorization'],'Bearer mock-process-key')
+        self.assertEqual(headers['accept'],'application/json')
+        self.assertEqual(headers['content-type'],'application/json')
+        self.assertEqual(headers['user-agent'],'SCU-Kebbi-V6/1.0')
+        self.assertNotIn('Python-urllib',headers['user-agent'])
+        payload=json.loads(request.data)
+        self.assertEqual(payload,dict(model='openai/gpt-oss-20b',messages=self.messages(),stream=False,
+                                      temperature=0,top_p=1,max_completion_tokens=256))
+        self.assertEqual(self.llm.env_name,'GROQ_API_KEY')
+
+    def test_403_401_400_429_preserve_safe_provider_error_without_credentials(self):
+        for status in (403,401,400,429):
+            with self.subTest(status=status):
+                body=dict(error=dict(code='permission_denied' if status==403 else 'test_error',
+                                     type='invalid_request_error',message='Request denied for this model.'))
+                self.llm.opener.open.reset_mock()
+                self.llm.opener.open.side_effect=urllib.error.HTTPError('https://fixture',status,'failed',{},
+                    io.BytesIO(json.dumps(body).encode()))
+                with self.assertLogs('baseline_api.cloud',level='WARNING') as logs:
+                    with self.assertRaises(cloud.CloudError) as caught:self.llm.generate(self.messages())
+                error=caught.exception
+                self.assertEqual(error.diagnostic['http_status'],status)
+                self.assertEqual(error.diagnostic['provider_message'],'Request denied for this model.')
+                self.assertEqual(error.diagnostic['provider_type'],'invalid_request_error')
+                self.assertEqual(error.diagnostic['api_key_env'],'GROQ_API_KEY')
+                self.assertTrue(error.diagnostic['api_key_configured'])
+                text=json.dumps(error.diagnostic)+'\n'.join(logs.output)
+                self.assertNotIn(os.environ['GROQ_API_KEY'],text)
+                self.assertNotIn('Authorization',text)
+                self.assertNotIn('Bearer',text)
+                for message in self.messages():self.assertNotIn(message['content'],text)
+                self.llm.opener.open.assert_called_once()
+
+    def test_error_redaction_prompt_echo_html_and_log_injection(self):
+        secret=os.environ['GROQ_API_KEY']
+        cases=[dict(error=dict(code='unsafe',message='Invalid token '+secret+' Bearer hidden-token gsk_othersecret')),
+               dict(error=dict(message='Authorization: Bearer hidden-token')),
+               dict(error=dict(message='Input rejected: '+self.messages()[0]['content'])),
+               dict(error=dict(message='Input rejected: '+self.messages()[1]['content'])),
+               dict(error=dict(message='Input rejected: '+json.dumps(self.messages(),ensure_ascii=False))),
+               dict(error=dict(message='Denied\r\nfor model.'),request_headers={'Authorization':'Bearer '+secret},
+                    messages=self.messages())]
+        for body in cases:
+            diagnostic=cloud.provider_error(json.dumps(body,ensure_ascii=False).encode(),self.messages(),secret)
+            text=json.dumps(diagnostic,ensure_ascii=False)
+            for forbidden in (secret,'hidden-token','gsk_othersecret','Authorization',* [m['content'] for m in self.messages()]):
+                self.assertNotIn(forbidden,text)
+            self.assertNotIn('\n',diagnostic.get('provider_message') or '')
+        html=('<html>error code: 1010 '+secret+self.messages()[0]['content']+'</html>').encode()
+        diagnostic=cloud.provider_error(html,self.messages(),secret)
+        self.assertEqual(diagnostic['provider_code'],'1010')
+        self.assertNotIn(secret,json.dumps(diagnostic))
+        self.assertNotIn('<html>',json.dumps(diagnostic))
+        generic=cloud.provider_error(b'<html>not a JSON error</html>',self.messages(),secret)
+        self.assertIn('omitted',generic['provider_message'])
+
+    def test_http_403_diagnostic_reaches_existing_client_without_changing_error_contract(self):
+        from fastapi.testclient import TestClient
+        from baseline_api import chat
+        engine=self.integrated()
+        body=dict(error=dict(code='permission_denied',type='permission_error',message='Model permission denied.'))
+        self.llm.opener.open.side_effect=urllib.error.HTTPError('https://fixture',403,'failed',{},
+            io.BytesIO(json.dumps(body).encode()))
+        with patch.object(server,'ROOT',Path(self.temp.name)), \
+                patch('baseline_api.integrated_chat.IntegratedQA',return_value=engine):
+            with TestClient(server.create_app(CONFIG)) as client:
+                for _ in range(300):
+                    if client.get('/health').status_code==200:break
+                    time.sleep(.01)
+                with self.assertLogs('baseline_api',level='WARNING') as logs:
+                    failed=client.post('/chat',json={'question':'問題'})
+                self.assertEqual(failed.status_code,502)  # Upstream 403, not local client authorization failure.
+                self.assertEqual(failed.json()['error'],'cloud_http_403')
+                self.assertFalse(failed.json()['success'])
+                self.assertEqual(failed.json()['answer'],'')
+                self.assertEqual(failed.json()['cloud_error']['http_status'],403)
+                self.assertEqual(len(engine.cache.cache.entries),0)
+                self.assertEqual(client.get('/health').status_code,200)
+                self.assertNotIn(os.environ['GROQ_API_KEY'],'\n'.join(logs.output))
+        error=urllib.error.HTTPError('http://127.0.0.1:8000/chat',502,'failed',{},io.BytesIO(failed.content))
+        with patch.object(chat.urllib.request,'urlopen',side_effect=error):
+            with self.assertRaises(chat.ChatError) as caught:chat.ask('問題')
+        self.assertIn('permission_denied',str(caught.exception))
+        self.assertIn('Model permission denied.',str(caught.exception))
+        self.assertNotIn(os.environ['GROQ_API_KEY'],str(caught.exception))
+
     def test_length_limited_answers_are_returned_but_not_cached(self):
         engine=self.integrated()
         self.llm.opener.open.side_effect=lambda *a,**kw:response(completion(finish='length'))

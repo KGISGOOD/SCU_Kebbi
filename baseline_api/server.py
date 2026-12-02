@@ -449,6 +449,10 @@ def create_app(config_path, run_dir=None):
         except InputRejected:
             return failure(422, "input_limit_exceeded", request_id)
         except CloudError as exc:
+            if exc.diagnostic is not None:
+                return JSONResponse(status_code=exc.status, content={
+                    'answer': '', 'success': False, 'error': exc.code, 'request_id': request_id,
+                    'cloud_error': exc.diagnostic})
             return failure(exc.status, exc.code, request_id)
         except Exception:
             return failure(500, "inference_failed", request_id)

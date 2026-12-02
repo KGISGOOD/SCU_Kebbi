@@ -2,8 +2,10 @@
 from copy import deepcopy
 import http.client
 import json
+import logging
 import math
 import os
+import re
 import socket
 import time
 import urllib.error
@@ -11,13 +13,59 @@ import urllib.parse
 import urllib.request
 
 PROVIDERS = {'groq': 'GROQ_API_KEY', 'nvidia': 'NVIDIA_API_KEY'}
+LOG = logging.getLogger('baseline_api.cloud')
+REQUEST_HEADERS = {'Content-Type': 'application/json', 'Accept': 'application/json',
+                   'User-Agent': 'SCU-Kebbi-V6/1.0'}
 
 
 class CloudError(RuntimeError):
     """Sanitized, transient request failure; never an answer or Cache entry."""
-    def __init__(self, code, status=502):
-        self.code, self.status = code, status
+    def __init__(self, code, status=502, diagnostic=None):
+        self.code, self.status, self.diagnostic = code, status, diagnostic
         super().__init__(code)
+
+
+def safe_error_text(value, messages, key):
+    """Return a bounded single-line field, never a request/body/header dump."""
+    if not isinstance(value, (str, int)) or isinstance(value, bool):
+        return None
+    text = str(value)
+    # Never retain excerpts from a provider which echoes the submitted prompt.
+    # Treat any 16-character overlap as sensitive, even inside escaped JSON.
+    decoded = text.replace('\\n', '\n').replace('\\"', '"')
+    for message in messages:
+        content = message['content']
+        if content and (content in decoded or (len(content) >= 16 and any(
+                content[i:i+16] in decoded for i in range(len(content)-15)))):
+            return '[omitted: provider echoed request content]'
+    for secret in (key, *(os.environ.get(name, '') for name in PROVIDERS.values())):
+        if secret:
+            text = text.replace(secret, '[REDACTED]')
+    text = re.sub(r'(?i)\b(?:gsk_|nvapi-|sk-)[A-Za-z0-9_-]+', '[REDACTED]', text)
+    text = re.sub(r'(?i)\bBearer\s+[^\s,;"<>]+', '[REDACTED]', text)
+    # Header or request-field echoes may contain credentials or partial context
+    # that cannot be reliably reconstructed. Omit the whole field conservatively.
+    if re.search(r'(?i)authorization|["\'](?:messages|prompt|context|api_key)["\']\s*:', text):
+        return '[omitted: provider echoed sensitive request fields]'
+    return re.sub(r'[\x00-\x1f\x7f-\x9f]+', ' ', text)[:512]
+
+
+def provider_error(raw, messages, key):
+    """Allowlist JSON error fields only; never log raw JSON, HTML or headers."""
+    try:
+        body = json.loads(raw.decode('utf-8'))
+    except (ValueError, UnicodeError):
+        body = None
+    error = body.get('error') if isinstance(body, dict) else None
+    if isinstance(error, dict):
+        return {name: safe_error_text(error.get(field), messages, key) for name, field in
+                [('provider_code', 'code'), ('provider_type', 'type'), ('provider_message', 'message')]}
+    # Common gateway/WAF plain-text error, without copying its HTML/error page.
+    match = re.search(rb'(?i)\berror\s+code\s*:\s*([0-9]{3,5})\b', raw)
+    if match:
+        return {'provider_code': match.group(1).decode('ascii'),
+                'provider_message': 'Upstream gateway returned this error code (non-JSON response).'}
+    return {'provider_message': 'Non-standard provider error body omitted; no request content logged.'}
 
 
 def validate_cloud(config):
@@ -75,6 +123,9 @@ class CloudLLM:
                              local_token_budget_enforced=False, truncation=False)
         self.opener = urllib.request.build_opener(NoRedirect())
         self.last = None
+        LOG.info('Cloud configured provider=%s model=%s endpoint=%s key_env=%s key_configured=True',
+                 self.options['provider'], self.options['model'],
+                 self.options['base_url'].rstrip('/') + '/chat/completions', self.env_name)
 
     def prepare_prompt(self, context, question, version):
         from experiments.baselines.rag_baseline.prompts import build_messages
@@ -98,7 +149,7 @@ class CloudLLM:
         start = time.perf_counter()
         for attempt in range(self.options['max_retries'] + 1):
             request = urllib.request.Request(self.options['base_url'].rstrip('/') + '/chat/completions', data=data,
-                headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key}, method='POST')
+                headers=dict(REQUEST_HEADERS, Authorization='Bearer ' + key), method='POST')
             try:
                 with self.opener.open(request, timeout=self.options['timeout_seconds']) as response:
                     if response.status != 200:
@@ -111,7 +162,21 @@ class CloudLLM:
             except urllib.error.HTTPError as exc:
                 status = exc.code
                 retry_after = exc.headers.get('Retry-After', '1') if exc.headers else '1'
-                exc.close()
+                try:
+                    raw_error = exc.read(16 * 1024)
+                except (OSError, http.client.HTTPException):
+                    raw_error = b''
+                finally:
+                    exc.close()
+                diagnostic = {'provider': self.options['provider'], 'model': self.options['model'],
+                              'endpoint': request.full_url, 'http_status': status,
+                              'api_key_env': self.env_name, 'api_key_configured': bool(key),
+                              'request_headers': dict(REQUEST_HEADERS),
+                              'generation': dict(params, **{token_key: self.max_new_tokens}, stream=False),
+                              'message_roles': [m['role'] for m in messages],
+                              'message_char_counts': [len(m['content']) for m in messages],
+                              **provider_error(raw_error, messages, key)}
+                LOG.warning('Cloud request rejected: %s', json.dumps(diagnostic, ensure_ascii=False))
                 if status == 429 and attempt < self.options['max_retries']:
                     try:
                         delay = float(retry_after)
@@ -121,7 +186,8 @@ class CloudLLM:
                         time.sleep(delay)
                         continue
                 suffix = '_check_model_and_parameters' if status in (400, 404, 422) else ''
-                raise CloudError('cloud_http_' + str(status) + suffix, 503 if status == 429 else 502) from None
+                raise CloudError('cloud_http_' + str(status) + suffix, 503 if status == 429 else 502,
+                                 diagnostic=diagnostic) from None
             except (TimeoutError, socket.timeout):
                 raise CloudError('cloud_timeout_not_retried', 504) from None
             except urllib.error.URLError as exc:

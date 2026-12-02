@@ -39,6 +39,12 @@ def ask(question, base_url='http://127.0.0.1:8000', timeout=180):
         try:
             body = json.loads(exc.read().decode('utf-8-sig'))
             detail = body.get('error') if isinstance(body, dict) else None
+            cloud_error = body.get('cloud_error') if isinstance(body, dict) else None
+            if isinstance(detail, str) and isinstance(cloud_error, dict):
+                info = [str(cloud_error[k]) for k in ('provider_code', 'provider_message')
+                        if isinstance(cloud_error.get(k), (str, int))]
+                if info:
+                    detail += '：' + '；'.join(info)
         except (ValueError, UnicodeError, OSError):
             detail = None
         finally:
