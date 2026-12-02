@@ -1,5 +1,6 @@
 """OpenAI-compatible text generation only; routing and RAG stay in IntegratedQA."""
 from copy import deepcopy
+from email.utils import parsedate_to_datetime
 import http.client
 import json
 import logging
@@ -66,6 +67,31 @@ def provider_error(raw, messages, key):
         return {'provider_code': match.group(1).decode('ascii'),
                 'provider_message': 'Upstream gateway returned this error code (non-JSON response).'}
     return {'provider_message': 'Non-standard provider error body omitted; no request content logged.'}
+
+
+def rate_limit_info(headers):
+    """Allowlist numeric waiting hints only; never forward arbitrary headers."""
+    result = {}
+    value = headers.get('Retry-After', '')
+    try:
+        delay = float(value)
+    except (ValueError, TypeError):
+        try:
+            delay = parsedate_to_datetime(value).timestamp() - time.time()
+        except (ValueError, TypeError, OverflowError):
+            delay = None
+    if delay is not None and math.isfinite(delay):
+        result['retry_after_seconds'] = max(0., delay)
+    for header, name in [('x-ratelimit-reset-tokens', 'token_reset_seconds'),
+                         ('x-ratelimit-reset-requests', 'request_reset_seconds')]:
+        value = headers.get(header, '')
+        if isinstance(value, str) and re.fullmatch(r'(?:\d+(?:\.\d+)?[hms])+', value):
+            result[name] = sum(float(n)*{'h':3600,'m':60,'s':1}[u]
+                               for n,u in re.findall(r'(\d+(?:\.\d+)?)([hms])', value))
+    remaining = headers.get('x-ratelimit-remaining-requests', '')
+    if isinstance(remaining, str) and remaining.isdigit():
+        result['daily_requests_remaining'] = int(remaining)
+    return result
 
 
 def validate_cloud(config):
@@ -175,6 +201,7 @@ class CloudLLM:
                               'generation': dict(params, **{token_key: self.max_new_tokens}, stream=False),
                               'message_roles': [m['role'] for m in messages],
                               'message_char_counts': [len(m['content']) for m in messages],
+                              **rate_limit_info(exc.headers or {}),
                               **provider_error(raw_error, messages, key)}
                 LOG.warning('Cloud request rejected: %s', json.dumps(diagnostic, ensure_ascii=False))
                 if status == 429 and attempt < self.options['max_retries']:

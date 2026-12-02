@@ -6,6 +6,11 @@ import io
 import json
 import math
 import os
+import re
+import socket
+import time
+import urllib.error
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 import sys
 import urllib.request
@@ -27,12 +32,21 @@ SD_ONLY_API = 'integrated_speculative_sd_only'
 THREE_B_API = 'integrated_3b_only'
 THREE_B_HISTORY_HEADER = list(HISTORY_HEADER)
 THREE_B_HISTORY_HEADER[8] = 'Greedy 生成耗時（秒）'
+GROQ_API = 'groq'
+GROQ_MODEL = 'openai/gpt-oss-20b'
+GROQ_HISTORY_HEADER = list(HISTORY_HEADER)
+GROQ_HISTORY_HEADER[7] = 'Cloud API 請求耗時（秒）'
+GROQ_EXTRA_HEADER = ['Provider', 'Model ID', 'Reasoning Tokens', 'Finish Reason', 'HTTP Status',
+                    'Provider 錯誤代碼', 'Provider 安全錯誤訊息', '重試次數']
 
 
-def run_paths(sd_only=False, three_b_only=False):
+def run_paths(sd_only=False, three_b_only=False, groq=False):
     """Keep original defaults; SD Only has its own CSV, checkpoint and lock."""
-    if sd_only and three_b_only:
-        raise ValueError('SD Only 與 3B Only 不可同時選取')
+    if sum((sd_only, three_b_only, groq)) > 1:
+        raise ValueError('SD Only、3B Only 與 Groq 不可同時選取')
+    if groq:
+        return (GROQ_API, ROOT/'tests/results/v6_groq_test_results.csv',
+                ROOT/'experiments/results/api_logs/v6_cloud_chat_history.csv')
     if three_b_only:
         return (THREE_B_API, ROOT/'tests/results/v6_3b_only_test_results.csv',
                 ROOT/'experiments/results/api_logs/v6_3b_only_chat_history.csv')
@@ -44,6 +58,13 @@ def run_paths(sd_only=False, three_b_only=False):
 
 
 def check_health(health, api_mode):
+    if api_mode == GROQ_API:
+        if (health.get('provider') != 'groq' or health.get('model') != GROQ_MODEL
+                or health.get('api_key_configured') is not True
+                or health.get('speculative_decoding_enabled') is not False
+                or health.get('greedy_verification_enabled') is not False):
+            raise ValueError('Groq 測試必須連接 groq / openai/gpt-oss-20b，且關閉本機 SD/Greedy')
+        api_mode = 'integrated_cloud'
     if (health.get('status') != 'ready' or health.get('api_mode') != api_mode
             or health.get('models_ready') is not True or health.get('accepting_requests') is not True):
         raise ValueError('V6 API 未 ready、仍忙碌或模式不符；預期 ' + api_mode)
@@ -134,7 +155,7 @@ def read_csv(path, header):
 
 
 def validate_record(row):
-    if len(row) != 12 or not row[0].strip() or not row[1].strip() or row[2] not in ('FAQ', 'Cache', 'RAG + SD', 'RAG + Target Greedy Fallback', 'RAG + 3B Greedy'):
+    if len(row) != 12 or not row[0].strip() or not row[1].strip() or row[2] not in ('FAQ', 'Cache', 'RAG + SD', 'RAG + Target Greedy Fallback', 'RAG + 3B Greedy', 'RAG + Cloud API'):
         raise ValueError('不完整或不成功的歷史紀錄')
     for value in row[3:]:
         if value and (not math.isfinite(float(value)) or float(value) < 0):
@@ -154,6 +175,146 @@ def http_json(base_url, method, endpoint, timeout, payload=None):
     if not isinstance(value, dict):
         raise ValueError('API 未回傳 JSON 物件')
     return value
+
+
+class GroqHTTPError(RuntimeError):
+    def __init__(self, status, body, retry_after=None):
+        self.status, self.body, self.retry_after = status, body, retry_after
+        super().__init__('本機 API HTTP %s / %s' % (status, body.get('error', 'http_error')))
+
+
+def groq_http_json(base_url, method, endpoint, timeout, payload=None):
+    try:
+        return http_json(base_url, method, endpoint, timeout, payload)
+    except urllib.error.HTTPError as exc:
+        status, retry = exc.code, (exc.headers or {}).get('Retry-After')
+        try:
+            body = json.loads(exc.read(32768).decode('utf-8-sig'))
+        except (ValueError, UnicodeError, OSError):
+            body = {}
+        finally:
+            exc.close()
+        raise GroqHTTPError(status, body if isinstance(body, dict) else {}, retry) from None
+
+
+def check_groq_response(response):
+    cloud = response.get('cloud') or {}
+    if (response.get('api_mode') != 'integrated_cloud' or cloud.get('provider') != 'groq'
+            or cloud.get('model') != GROQ_MODEL or (response.get('speculative') or {}).get('used')):
+        raise ValueError('Groq 回應的模式、Provider 或模型不符，停止以免混用結果')
+    if response.get('answer_source') == 'rag':
+        seconds = cloud.get('request_seconds')
+        if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
+            raise ValueError('RAG + Groq 必須有實際 Cloud API 請求耗時')
+    elif cloud.get('request_seconds') is not None or cloud.get('output_token_count') is not None:
+        raise ValueError('FAQ/Cache 不應包含新的雲端生成紀錄')
+
+
+def check_groq_record(row):
+    validate_record(row)
+    if row[2] not in ('FAQ', 'Cache', 'RAG + Cloud API') or row[8] != '':
+        raise ValueError('Groq 歷史來源不符或含 Greedy 耗時')
+    if row[2] == 'RAG + Cloud API' and row[7] == '':
+        raise ValueError('Groq 歷史缺少 Cloud API 請求耗時')
+
+
+def history_digest(rows):
+    return hashlib.sha256(json.dumps(rows, ensure_ascii=False).encode('utf-8')).hexdigest()
+
+
+def recovered_groq(before, after, question):
+    if len(after) != len(before)+1 or after[:-1] != before:
+        raise ValueError('中斷後歷史無法唯一配對；請人工確認，禁止自動重送')
+    row = after[-1]
+    check_groq_record(row)
+    if row[0] != question:
+        raise ValueError('中斷後歷史題目不符，禁止重送或配對其他請求')
+    return {'success': True, 'api_mode': 'integrated_cloud', 'request_id': None,
+            'answer': row[1], 'answer_source': {'FAQ':'faq','Cache':'cache','RAG + Cloud API':'rag'}[row[2]],
+            'cloud': {'provider':'groq','model':GROQ_MODEL,
+                      'request_seconds': float(row[7]) if row[7] else None,
+                      'output_token_count': int(row[11]) if row[11] else None},
+            '_history_recovered': True}
+
+
+def groq_retry_delay(error, retries):
+    info = error.body.get('cloud_error') or {}
+    delay = info.get('retry_after_seconds')
+    if delay is None and error.retry_after is not None:
+        try:
+            delay = float(error.retry_after)
+        except (TypeError, ValueError):
+            try:
+                delay = parsedate_to_datetime(error.retry_after).timestamp() - time.time()
+            except (TypeError, ValueError, OverflowError):
+                delay = None
+    if type(delay) in (float, int) and math.isfinite(delay) and delay >= 0:
+        return delay
+    hints = [info.get(name) for name in ('token_reset_seconds','request_reset_seconds')]
+    hints = [v for v in hints if type(v) in (int,float) and math.isfinite(v) and v >= 0]
+    return max(hints) if hints else 10 * 2 ** (retries-1)
+
+
+def groq_submit(client, base_url, timeout, question, history, before, state, state_path, sleep):
+    retries, rate_retries, transient_retries = 0, 0, 0
+    while True:
+        try:
+            state['groq_failure'] = None
+            write_state(state_path, state)  # Ctrl+C after sending must remain an uncertain POST.
+            result = client(base_url, 'POST', '/chat', timeout, {'question':question})
+            if result.get('success') is not True or result.get('error'):
+                raise GroqHTTPError(500, result)
+            return result, retries
+        except (GroqHTTPError, urllib.error.URLError, ConnectionError, TimeoutError) as error:
+            after = read_csv(history, GROQ_HISTORY_HEADER)
+            if after != before:
+                return recovered_groq(before, after, question), retries
+            if isinstance(error, GroqHTTPError):
+                info = error.body.get('cloud_error') or {}
+                status = info.get('http_status', error.status)
+                message = info.get('provider_message') or ''
+                # Groq's remaining-requests header refers to the DAILY request budget.
+                daily = status == 429 and (info.get('daily_requests_remaining') == 0 or bool(
+                    re.search(r'\b(?:TPD|RPD)\b|per day|daily|每日', str(message), re.I)))
+                uncertain = (error.status == 504 or error.body.get('error') in
+                             ('csv_recording_failed', 'cloud_connection_failed_not_retried', 'cloud_timeout_not_retried'))
+                safe = not uncertain
+                state['groq_failure'] = {'confirmed':safe, 'status':status, 'daily_quota':daily,
+                                         'provider_code':info.get('provider_code'),
+                                         'provider_message':message, 'retry_count':retries}
+                state['groq_last_error'] = dict(state['groq_failure'])
+                write_state(state_path, state)
+                if daily:
+                    raise RuntimeError('已確認 Groq 每日額度耗盡，停止整批並保留進度') from None
+                if not safe or status not in (429,502,503):
+                    raise
+                if status == 429:
+                    if rate_retries >= 3:raise
+                    rate_retries += 1
+                else:
+                    if transient_retries >= 2:raise
+                    transient_retries += 1
+                retries += 1
+                delay = groq_retry_delay(error, rate_retries if status==429 else transient_retries)
+            else:
+                # A refused connection/DNS failure proves the POST was not sent.
+                # Read timeouts/resets may already have generated and must not be blindly replayed.
+                reason = getattr(error, 'reason', error)
+                safe = isinstance(reason, (ConnectionRefusedError, socket.gaierror))
+                state['groq_failure'] = {'confirmed':safe, 'retry_count':retries,
+                                         'provider_message':'連線尚未建立' if safe else '請求結果不明，先確認歷史與 Cache 狀態'}
+                write_state(state_path, state)
+                if not safe or transient_retries >= 2:raise
+                transient_retries += 1; retries += 1
+                delay = 10 * 2 ** (transient_retries-1)
+            print('API 限制／暫時失敗：等待 %.4f 秒，重試第 %d 次。' % (delay,retries),flush=True)
+            state['groq_failure']['retry_count'] = retries
+            write_state(state_path,state)
+            sleep(delay)
+            check_health(client(base_url,'GET','/health',min(timeout,15)),GROQ_API)
+            after = read_csv(history,GROQ_HISTORY_HEADER)
+            if after != before:
+                return recovered_groq(before,after,question),retries
 
 
 def write_state(path, state):
@@ -190,11 +351,18 @@ def exclusive(path):
 
 
 def run(plan, output, history, base_url, timeout=180, resume=False, restart=False,
-        retry_uncertain=False, client=http_json, references=None, api_mode=VERIFIED_API):
-    if api_mode not in (VERIFIED_API, SD_ONLY_API, THREE_B_API):
+        retry_uncertain=False, client=http_json, references=None, api_mode=VERIFIED_API,
+        interval=10, sleep=time.sleep):
+    started = time.perf_counter()
+    groq = api_mode == GROQ_API
+    if api_mode not in (VERIFIED_API, SD_ONLY_API, THREE_B_API, GROQ_API):
         raise ValueError('不支援的 API 模式')
-    history_header = THREE_B_HISTORY_HEADER if api_mode == THREE_B_API else HISTORY_HEADER
-    result_header = ['問題分類'] + history_header
+    if groq and (type(interval) not in (int,float) or not math.isfinite(interval) or interval < 0):
+        raise ValueError('interval 必須為有限且非負秒數')
+    if groq and client is http_json:
+        client = groq_http_json
+    history_header = GROQ_HISTORY_HEADER if groq else THREE_B_HISTORY_HEADER if api_mode == THREE_B_API else HISTORY_HEADER
+    result_header = ['問題分類'] + history_header + (GROQ_EXTRA_HEADER if groq else [])
     if references is not None and [(r['category'], r['question']) for r in references] != list(plan):
         raise ValueError('參考資料與執行題目不符')
     output, history = Path(output).resolve(), Path(history).resolve()
@@ -203,7 +371,7 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
     if resume and restart:
         raise ValueError('resume 與 restart 不可同時使用')
     preflight = None
-    if api_mode in (SD_ONLY_API, THREE_B_API):
+    if api_mode in (SD_ONLY_API, THREE_B_API, GROQ_API):
         # Refuse a wrong server before creating or overwriting SD Only results.
         preflight = client(base_url, 'GET', '/health', min(timeout, 15))
         check_health(preflight, api_mode)
@@ -212,12 +380,19 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
     with exclusive(output.with_suffix('.lock')):
         digest = hashlib.sha256(json.dumps(plan, ensure_ascii=False).encode('utf-8')).hexdigest()
         expected = {'plan_sha256': digest, 'base_url': base_url, 'history_file': str(history), 'api_mode': api_mode}
+        if groq:
+            expected.update(provider='groq',model=GROQ_MODEL)
+            if restart and output.exists():
+                raise ValueError('Groq 不覆寫既有成功答案；請使用自動續跑，或先自行保存既有結果')
+            if output.exists() and not restart:
+                resume = True  # Groq re-runs always preserve completed answers.
         if references is not None:
             expected['expectations_sha256'] = hashlib.sha256(json.dumps(references, ensure_ascii=False).encode('utf-8')).hexdigest()
         if output.exists() and not (resume or restart):
             raise ValueError('結果已存在：使用 --resume 續跑，或 --restart 明確重測並覆寫結果')
         if restart:
             print('警告：重測會覆寫本執行器結果，但不會清空 API Cache 或歷史；不是 Cold Cache 測試。', flush=True)
+        recovery = None
         if resume:
             print('續跑只驗證題目與結果前綴；無法確認 API 是否曾重啟或 Cache 是否曾被其他用戶改變。', flush=True)
             saved = read_csv(output, result_header)
@@ -230,17 +405,37 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
             for i, row in enumerate(saved):
                 if row[:2] != list(plan[i]):
                     raise ValueError('續跑問題分類或順序不符，第 %d 筆' % (i+1))
-                validate_record(row[1:])
+                if groq:
+                    check_groq_record(row[1:13])
+                    if row[13:15] != ['groq',GROQ_MODEL]:
+                        raise ValueError('Groq 續跑 CSV 的 Provider/Model 不符')
+                else:
+                    validate_record(row[1:])
                 if api_mode == THREE_B_API:
                     check_3b_only_record(row[1:])
                 if api_mode == SD_ONLY_API and (row[9] != '' or row[3] == 'RAG + Target Greedy Fallback'):
                     raise ValueError('SD Only 續跑資料含 Greedy 耗時或備援來源，拒絕混用')
             pending = state.get('pending')
             if pending is not None:
+                if groq and state.get('groq_recovery_forbidden'):
+                    raise ValueError('上次 API 回應的模式／模型不符，不能僅憑歷史 CSV 復原，請先人工確認')
                 if pending == len(saved)-1:
                     state['pending'] = None  # CSV was durable before checkpoint completion.
                 elif pending != len(saved):
                     raise ValueError('請求檢查點與結果不一致')
+                elif groq and (state.get('groq_failure') or {}).get('confirmed'):
+                    state['pending'] = None  # Explicit failure, safe to retry on a subsequent invocation.
+                elif groq:
+                    snapshot = state.get('pending_history') or {}
+                    current = read_csv(history,history_header)
+                    length = snapshot.get('length')
+                    if type(length) is not int or history_digest(current[:length]) != snapshot.get('sha256'):
+                        raise ValueError('Groq 中斷檢查點缺少可核對的歷史前綴，請人工確認')
+                    if len(current) != length:
+                        recovery = recovered_groq(current[:length],current,plan[len(saved)][1])
+                        print('已從 API 歷史復原成功回答；不重送該題。',flush=True)
+                    elif not retry_uncertain:
+                        raise ValueError('Groq 上次請求結果不明且歷史尚無答案；Cache 可能改變。確認後用 --resume --retry-uncertain')
                 elif not retry_uncertain:
                     raise ValueError('上次請求狀態不明，Cache 可能已改變；確認後用 --resume --retry-uncertain 重試該題')
                 else:
@@ -257,6 +452,9 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
         write_state(state_path, state)
         if len(saved) == len(plan):
             print('所有題目已完成，未呼叫 API。', flush=True)
+            if groq:
+                print('Groq 完成：成功 %d｜失敗 0｜執行 %.4f 秒｜CSV: %s' %
+                      (len(saved),time.perf_counter()-started,output),flush=True)
             return len(saved)
         if preflight is None:
             check_health(client(base_url, 'GET', '/health', min(timeout, 15)), api_mode)
@@ -266,20 +464,39 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
                 category, question = plan[index]
                 before = read_csv(history, history_header)
                 state['pending'] = index
+                if groq and recovery is None:
+                    state['pending_history'] = {'length':len(before),'sha256':history_digest(before)}
+                    state['groq_failure'] = None
+                    state['groq_last_error'] = None
+                    state['groq_recovery_forbidden'] = False
                 write_state(state_path, state)  # Must precede sending the non-idempotent POST.
                 try:
-                    response = client(base_url, 'POST', '/chat', timeout, {'question': question})
+                    retries = 0
+                    if groq and recovery is not None:
+                        response, recovery = recovery, None
+                    elif groq:
+                        response, retries = groq_submit(client,base_url,timeout,question,history,before,state,state_path,sleep)
+                    else:
+                        response = client(base_url, 'POST', '/chat', timeout, {'question': question})
                     if response.get('success') is not True or response.get('error'):
                         raise ValueError('API 問答失敗: ' + str(response.get('error')))
                     if api_mode == SD_ONLY_API:
                         check_sd_only_response(response)
                     if api_mode == THREE_B_API:
                         check_3b_only_response(response)
+                    if groq:
+                        try:
+                            check_groq_response(response)
+                        except ValueError:
+                            state['groq_recovery_forbidden'] = True
+                            write_state(state_path,state)
+                            raise
                     answer = response.get('answer')
-                    if not isinstance(answer, str) or not answer.strip() or not response.get('request_id'):
+                    recovered = groq and response.get('_history_recovered') is True
+                    if not isinstance(answer, str) or not answer.strip() or (not response.get('request_id') and not recovered):
                         raise ValueError('API 成功回應不完整')
                     after = read_csv(history, history_header)
-                    if len(after) != len(before)+1 or after[:-1] != before:
+                    if not recovered and (len(after) != len(before)+1 or after[:-1] != before):
                         raise ValueError('歷史 CSV 未恰好追加一筆或有其他請求，拒絕配對')
                     row = after[-1]
                     source = {'faq': 'FAQ', 'cache': 'Cache', 'rag': 'RAG + SD'}.get(response.get('answer_source'))
@@ -287,9 +504,13 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
                         source = 'RAG + Target Greedy Fallback'
                     if api_mode == THREE_B_API and response.get('answer_source') == 'rag':
                         source = 'RAG + 3B Greedy'
+                    if groq and response.get('answer_source') == 'rag':
+                        source = 'RAG + Cloud API'
                     validate_record(row)
                     if api_mode == THREE_B_API:
                         check_3b_only_record(row)
+                    if groq:
+                        check_groq_record(row)
                     if api_mode == SD_ONLY_API and row[8] != '':
                         raise ValueError('SD Only 歷史 CSV 的 Greedy 耗時必須留空，不得為0或其他數值')
                     if row[:3] != [question, answer, source]:
@@ -297,8 +518,15 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
                     row = list(row)
                     row[3:11] = [seconds_text(v) for v in row[3:11]]
                     offset = stream.tell()
+                    extra = []
+                    if groq:
+                        cloud = response['cloud']
+                        error = state.get('groq_last_error') or {}
+                        extra = ['groq',GROQ_MODEL,cloud.get('reasoning_tokens'),cloud.get('finish_reason'),
+                                 None if recovered else 200,error.get('provider_code'),
+                                 error.get('provider_message'),retries]
                     try:
-                        writer.writerow([category] + row)
+                        writer.writerow([category] + row + extra)
                         stream.flush()
                         os.fsync(stream.fileno())
                     except Exception:
@@ -306,7 +534,7 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
                         stream.truncate()
                         raise
                     state['pending'] = None
-                    diagnostic = {'request_id': response['request_id'], 'category': category,
+                    diagnostic = {'request_id': response.get('request_id'), 'category': category,
                                   'question': question, 'actual': response}
                     if references is not None:
                         diagnostic['expected'] = references[index]
@@ -316,14 +544,26 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
                     write_state(state_path, state)
                     print('[%d/%d] %s 完成｜%s｜%s 秒｜%s' %
                           (index+1, len(plan), category, source, row[10], question), flush=True)
+                    if groq:
+                        print('成功 %d 題｜失敗 0 題（待測 %d 題）' % (index+1,len(plan)-index-1),flush=True)
                     if category == 'A' and response.get('faq_accepted') is not True:
                         print('FAQ未命中：%s；Top1=%s Top2=%s margin=%s' %
                               (response.get('faq_rejection_reason') or 'not_exposed_by_api',
                                response.get('faq_top1_score'), response.get('faq_top2_score'),
                                response.get('faq_score_margin')), flush=True)
-                except BaseException:
+                    if groq and index+1 < len(plan):
+                        sleep(interval)
+                except BaseException as exc:
+                    if groq:
+                        count = len(read_csv(output,result_header))
+                        failed = int(count <= index and not isinstance(exc, KeyboardInterrupt))
+                        print('[%d/%d] %s 失敗／中止｜%s｜總耗時未取得｜成功 %d｜失敗 %d｜未完成 %d｜CSV: %s｜執行 %.4f 秒' %
+                              (index+1,len(plan),category,question,count,failed,len(plan)-count,output,time.perf_counter()-started),file=sys.stderr)
                     print('已停止，成功資料已保留。請求可能已執行；尤其 timeout 後 Cache 狀態可能已改變。不要直接重送。', file=sys.stderr)
                     raise
+        if groq:
+            print('Groq 完成：成功 %d｜失敗 0｜執行 %.4f 秒｜CSV: %s' %
+                  (len(plan),time.perf_counter()-started,output),flush=True)
         return len(plan)
 
 
@@ -334,6 +574,8 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--sd-only', action='store_true', help='要求 SD Only API，使用獨立結果及續跑檔')
     mode.add_argument('--3b-only', dest='three_b_only', action='store_true', help='要求 3B Only API，使用獨立結果及續跑檔')
+    mode.add_argument('--groq', action='store_true', help='固定 groq / openai/gpt-oss-20b，自動續跑獨立結果')
+    parser.add_argument('--interval', type=float, default=10, help='Groq 每題完成後等待秒數（預設10；其他版本不使用）')
     parser.add_argument('--history-file', type=Path, default=None,
                         help='API 實際歷史 CSV；遠端 API 必須提供可讀取的共用路徑')
     parser.add_argument('--timeout', type=float, default=180)
@@ -344,12 +586,14 @@ def main():
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or args.timeout <= 0 or (args.retry_uncertain and not args.resume):
         parser.error('timeout 必須為正數；retry-uncertain 必須搭配 resume')
+    if not math.isfinite(args.interval) or args.interval < 0:
+        parser.error('interval 必須是有限且非負的秒數')
     try:
-        api_mode, output, history = run_paths(args.sd_only, args.three_b_only)
+        api_mode, output, history = run_paths(args.sd_only, args.three_b_only,args.groq)
         run(questions(ROOT/'tests/questions', args.category), output,
             args.history_file if args.history_file is not None else history,
             args.base_url, args.timeout, args.resume, args.restart, args.retry_uncertain,
-            references=expectations(ROOT/'tests/questions', args.category), api_mode=api_mode)
+            references=expectations(ROOT/'tests/questions', args.category), api_mode=api_mode,interval=args.interval)
     except (Exception, KeyboardInterrupt) as exc:
         parser.exit(1, '測試停止: %s\n' % exc)
 
