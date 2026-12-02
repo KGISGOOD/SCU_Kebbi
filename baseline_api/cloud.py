@@ -14,6 +14,7 @@ import urllib.parse
 import urllib.request
 
 PROVIDERS = {'groq': 'GROQ_API_KEY', 'nvidia': 'NVIDIA_API_KEY'}
+GROQ_GPT_OSS_MODELS = {'openai/gpt-oss-20b', 'openai/gpt-oss-120b'}
 LOG = logging.getLogger('baseline_api.cloud')
 REQUEST_HEADERS = {'Content-Type': 'application/json', 'Accept': 'application/json',
                    'User-Agent': 'SCU-Kebbi-V6/1.0'}
@@ -119,8 +120,13 @@ def validate_cloud(config):
         raise ValueError('local request_timeout_seconds must exceed the complete Cloud timeout/retry budget')
     params = options['generation']
     # Only a small common, explicit API subset. Never silently remove unsupported parameters.
-    if not isinstance(params, dict) or set(params) != {'temperature', 'top_p'}:
-        raise ValueError('Cloud generation supports only explicit temperature and top_p; unsupported parameters rejected')
+    if not isinstance(params, dict) or set(params) - {'reasoning_effort'} != {'temperature', 'top_p'}:
+        raise ValueError('Cloud generation requires temperature/top_p; only Groq GPT-OSS may also set reasoning_effort')
+    if 'reasoning_effort' in params:
+        if options['provider'] != 'groq' or options['model'] not in GROQ_GPT_OSS_MODELS:
+            raise ValueError('reasoning_effort is supported here only for Groq openai/gpt-oss-20b or openai/gpt-oss-120b')
+        if params['reasoning_effort'] not in ('low', 'medium', 'high'):
+            raise ValueError('Groq GPT-OSS reasoning_effort must be low, medium or high')
     for key, lower, upper in [('temperature', 0, 1), ('top_p', 0, 1)]:
         value = params[key]
         if type(value) not in (int, float) or not math.isfinite(value) or not lower <= value <= upper or (key == 'top_p' and value == 0):
@@ -228,12 +234,31 @@ class CloudLLM:
         try:
             choice = result['choices'][0]
             answer, finish = choice['message']['content'], choice['finish_reason']
+            usage = result.get('usage') or {}
+            tokens = usage.get('completion_tokens')
+            details = usage.get('completion_tokens_details')
+            reasoning = details.get('reasoning_tokens') if isinstance(details, dict) else None
+            reasoning = reasoning if type(reasoning) is int and reasoning >= 0 else None
             if not isinstance(answer, str) or not answer.strip():
+                if self.options['provider'] == 'groq':
+                    # Provider fields are untrusted: only numeric usage and known
+                    # stop labels are safe. Never log message/reasoning/raw usage.
+                    diagnostic = {
+                        'provider': self.options['provider'], 'model': self.options['model'], 'http_status': 200,
+                        'provider_code': 'cloud_empty_answer',
+                        'provider_message': 'Provider returned no usable answer; inspect finish_reason and token usage.',
+                        'finish_reason': finish if finish in ('stop', 'length', 'content_filter', 'tool_calls', 'function_call')
+                                         else None if finish is None else 'unrecognized',
+                        'completion_tokens': tokens if type(tokens) is int and tokens >= 0 else None,
+                        'reasoning_tokens': reasoning,
+                        'max_completion_tokens': payload[token_key],
+                        'reasoning_effort': params.get('reasoning_effort'),
+                    }
+                    LOG.warning('Cloud empty answer: %s', json.dumps(diagnostic, ensure_ascii=False))
+                    raise CloudError('cloud_empty_answer', diagnostic=diagnostic)
                 raise CloudError('cloud_empty_answer')
             if finish not in ('stop', 'length'):
                 raise CloudError('cloud_unsupported_finish_reason')
-            usage = result.get('usage') or {}
-            tokens = usage.get('completion_tokens')
             if tokens is not None and (type(tokens) is not int or tokens < 0):
                 raise CloudError('cloud_invalid_usage')
         except (KeyError, IndexError, TypeError, AttributeError):
@@ -242,6 +267,9 @@ class CloudLLM:
                      'response_model': result.get('model'),
                      'request_seconds': time.perf_counter() - start, 'attempts': attempt + 1,
                      'output_token_count': tokens, 'finish_reason': finish, 'truncated': finish == 'length'}
+        if (self.options['provider'] == 'nvidia' or
+                (self.options['provider'] == 'groq' and self.options['model'] in GROQ_GPT_OSS_MODELS)):
+            self.last['reasoning_tokens'] = reasoning
         return answer  # Never rewrite, strip or truncate the provider's answer.
 
 
