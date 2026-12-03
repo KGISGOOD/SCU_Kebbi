@@ -18,6 +18,7 @@ GROQ_GPT_OSS_MODELS = {'openai/gpt-oss-20b', 'openai/gpt-oss-120b'}
 # NVIDIA's model-specific NIM references document this same parameter for these
 # two models. This is NOT a blanket permission for other NVIDIA reasoning models.
 NVIDIA_REASONING_MODELS = {'openai/gpt-oss-20b', 'openai/gpt-oss-120b'}
+NVIDIA_THINKING_MODELS = {'nvidia/nemotron-3.5-lightning-30b-a3b'}
 LOG = logging.getLogger('baseline_api.cloud')
 REQUEST_HEADERS = {'Content-Type': 'application/json', 'Accept': 'application/json',
                    'User-Agent': 'SCU-Kebbi-V6/1.0'}
@@ -123,8 +124,13 @@ def validate_cloud(config):
         raise ValueError('local request_timeout_seconds must exceed the complete Cloud timeout/retry budget')
     params = options['generation']
     # Only a small common, explicit API subset. Never silently remove unsupported parameters.
-    if not isinstance(params, dict) or set(params) - {'reasoning_effort'} != {'temperature', 'top_p'}:
-        raise ValueError('Cloud generation requires temperature/top_p; documented GPT-OSS endpoints may also set reasoning_effort')
+    if not isinstance(params, dict) or set(params) - {'reasoning_effort', 'enable_thinking'} != {'temperature', 'top_p'}:
+        raise ValueError('Cloud generation requires temperature/top_p; reasoning options must match documented provider/model support')
+    if 'enable_thinking' in params:
+        if options['provider'] != 'nvidia' or options['model'] not in NVIDIA_THINKING_MODELS:
+            raise ValueError('enable_thinking is supported here only for NVIDIA Nemotron 3.5 Lightning 30B A3B')
+        if type(params['enable_thinking']) is not bool:
+            raise ValueError('enable_thinking must be a JSON boolean, true or false')
     if 'reasoning_effort' in params:
         allowed = {'groq': GROQ_GPT_OSS_MODELS, 'nvidia': NVIDIA_REASONING_MODELS}
         if options['model'] not in allowed[options['provider']]:
@@ -178,8 +184,11 @@ class CloudLLM:
         if not key:
             raise CloudError('cloud_api_key_missing')
         params = dict(self.options['generation'])
+        thinking = params.pop('enable_thinking', None)
         token_key = 'max_completion_tokens' if self.options['provider'] == 'groq' else 'max_tokens'
         payload = dict(model=self.options['model'], messages=messages, stream=False, **params)
+        if thinking is not None:
+            payload['chat_template_kwargs'] = {'enable_thinking': thinking}
         payload[token_key] = self.max_new_tokens
         data = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8')
         start = time.perf_counter()
@@ -208,7 +217,9 @@ class CloudLLM:
                               'endpoint': request.full_url, 'http_status': status,
                               'api_key_env': self.env_name, 'api_key_configured': bool(key),
                               'request_headers': dict(REQUEST_HEADERS),
-                              'generation': dict(params, **{token_key: self.max_new_tokens}, stream=False),
+                              'generation': dict(params, **{token_key: self.max_new_tokens}, stream=False,
+                                                 **({'chat_template_kwargs': payload['chat_template_kwargs']}
+                                                    if thinking is not None else {})),
                               'message_roles': [m['role'] for m in messages],
                               'message_char_counts': [len(m['content']) for m in messages],
                               **rate_limit_info(exc.headers or {}),
@@ -258,6 +269,8 @@ class CloudLLM:
                         token_key: payload[token_key],
                         'reasoning_effort': params.get('reasoning_effort'),
                     }
+                    if thinking is not None:
+                        diagnostic['enable_thinking'] = thinking
                     LOG.warning('Cloud empty answer: %s', json.dumps(diagnostic, ensure_ascii=False))
                     raise CloudError('cloud_empty_answer', diagnostic=diagnostic)
                 raise CloudError('cloud_empty_answer')
