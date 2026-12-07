@@ -1,4 +1,4 @@
-"""Three NVIDIA experiments; synthetic models, HTTP responses and temporary CSVs only."""
+"""Bolt profile isolation; synthetic models, HTTP responses and temporary CSVs only."""
 from copy import deepcopy
 import csv
 import io
@@ -76,14 +76,6 @@ class VariantCloudTests(unittest.TestCase):
                     self.assertEqual(payload['model'],'stg/nvidia/nemotron-3.5-bolt-e4b')
                     self.assertEqual(payload['chat_template_kwargs'],{'enable_thinking':False})
                     self.assertNotIn('reasoning_effort',payload)
-                elif variant=='glm':
-                    # The hosted schema does not confirm these wire overrides.
-                    self.assertNotIn('reasoning_effort',payload)
-                    self.assertNotIn('chat_template_kwargs',payload)
-                    self.assertNotIn('clear_thinking',payload)
-                else:
-                    self.assertEqual(payload['reasoning_effort'],'none')
-                    self.assertNotIn('chat_template_kwargs',payload)
                 self.assertEqual(self.llm.last['reasoning_tokens'],3)
                 self.assertNotIn('PRIVATE_NOT_AN_ANSWER',json.dumps(self.llm.last))
 
@@ -95,14 +87,10 @@ class VariantCloudTests(unittest.TestCase):
             llm.opener.open.side_effect=lambda *a,**kw:response_fixture.response(response_fixture.completion())
             llm.generate(self.messages())
             self.assertEqual(json.loads(llm.opener.open.call_args.args[0].data)['model'],model)
-        for variant,update in [('bolt',{'reasoning_effort':'none'}),('mistral',{'reasoning_effort':'low'}),
-                               ('mistral',{'enable_thinking':False}),('glm',{'reasoning_effort':'low'}),
-                               ('glm',{'clear_thinking':True}),('glm',{'enable_thinking':False})]:
+        for variant,update in [('bolt',{'reasoning_effort':'none'}),('bolt',{'clear_thinking':True}),
+                               ('bolt',{'enable_thinking':'false'})]:
             c=server.load_settings(config_path(variant));c['cloud']['generation'].update(update)
             with self.subTest(variant=variant,update=update),self.assertRaises(ValueError):cloud.validate_cloud(c)
-        for value in ('none','high'):
-            c=server.load_settings(config_path('mistral'));c['cloud']['generation']['reasoning_effort']=value
-            cloud.validate_cloud(c)
 
     def test_empty_responses_from_all_models_keep_usage_but_no_private_reasoning_or_cache(self):
         for variant in cloud.NVIDIA_EXPERIMENTS:
@@ -124,7 +112,7 @@ class VariantCloudTests(unittest.TestCase):
             self.assertNotIn('PRIVATE_THINKING','\n'.join(logs.output))
             self.assertNotIn(os.environ['NVIDIA_API_KEY'],'\n'.join(logs.output))
 
-    def test_http_health_faq_cache_rag_and_three_histories_are_independent(self):
+    def test_http_health_faq_cache_rag_and_cloud_histories_are_independent(self):
         from fastapi.testclient import TestClient
         folder=Path(self.temp.name)
         history_dir=folder/'experiments/results/api_logs';history_dir.mkdir(parents=True)
@@ -167,7 +155,7 @@ class VariantCloudTests(unittest.TestCase):
                     patch('sys.stdout',new_callable=io.StringIO) as output:
                 chat.interact('http://127.0.0.1:8002',180)
             self.assertIn('完整正常回答。',output.getvalue())
-        self.assertEqual(len(list(history_dir.glob('*.csv'))),5)
+        self.assertEqual(len(list(history_dir.glob('*.csv'))),3)
 
 
 class ProfileAPI(runner_fixture.FakeGroq):
@@ -228,14 +216,14 @@ class VariantRunnerTests(unittest.TestCase):
 
     def test_wrong_api_config_model_or_experiment_is_rejected_before_post(self):
         self.select('bolt')
-        for field,value in [('sha256','0'*64),('model','wrong-model'),('variant','glm')]:
+        for field,value in [('sha256','0'*64),('model','wrong-model'),('variant','wrong-profile')]:
             old=getattr(self.api,field);setattr(self.api,field,value)
             with self.subTest(field=field),self.assertRaises(ValueError):self.run_plan()
             self.assertFalse(self.output.exists());self.assertEqual(self.api.posts,[])
             setattr(self.api,field,old)
 
     def test_resume_refuses_same_model_with_changed_generation_settings(self):
-        self.select('mistral');self.run_plan()
+        self.select('bolt');self.run_plan()
         original=self.output.read_bytes(),len(self.api.posts)
         self.settings['max_new_tokens']=4096
         self.sha256=self.api.sha256=fingerprint(self.settings)
@@ -327,7 +315,7 @@ class VariantRunnerTests(unittest.TestCase):
             self.assertEqual(len(self.api.posts),3)
 
     def test_unknown_timeout_requires_explicit_confirmation_and_preserves_prefix(self):
-        self.select('glm');self.api.actions=[None,TimeoutError()]
+        self.select('bolt');self.api.actions=[None,TimeoutError()]
         with self.assertRaises(TimeoutError):self.run_plan()
         first=self.rows()[0]
         with self.assertRaises(ValueError):self.run_plan()
@@ -357,7 +345,15 @@ class VariantRunnerTests(unittest.TestCase):
         self.settings['cloud']['model']='nvidia/nemotron-3.5-bolt-e4b'
         path.write_text(json.dumps(self.settings),encoding='utf-8')
         self.assertEqual(runner.nvidia_model(path,'bolt'),'nvidia/nemotron-3.5-bolt-e4b')
-        with self.assertRaises(ValueError):runner.nvidia_model(path,'glm')
+        with self.assertRaises(ValueError):runner.nvidia_model(path,'unknown-profile')
+
+    def test_retired_profile_flags_are_rejected_without_sending_requests(self):
+        for flag in ('--nvidia-glm','--nvidia-mistral'):
+            with patch('sys.argv',['run_v6_questions.py',flag]),patch.object(runner,'run') as run, \
+                    patch('sys.stderr',new_callable=io.StringIO):
+                with self.assertRaises(SystemExit) as caught:runner.main()
+                self.assertEqual(caught.exception.code,2)
+                run.assert_not_called()
 
 
 if __name__=='__main__':unittest.main()

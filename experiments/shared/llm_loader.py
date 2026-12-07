@@ -191,13 +191,3 @@ class LLMLoader:
             List of generated text strings.
         """
         return [self.generate(prompt, **kwargs) for prompt in prompts]
-
-
-if __name__ == "__main__":
-    # Simple test (will fail if model not available, but we can check instantiation)
-    try:
-        llm = LLMLoader()
-        print(f"LLM loader initialized for {llm.model_id} on {llm.device}")
-        print(f"Model dtype: {llm.model.dtype}")
-    except Exception as e:
-        print(f"Failed to initialize LLM loader: {e}")

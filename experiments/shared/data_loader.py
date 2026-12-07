@@ -370,15 +370,3 @@ def load_documents_from_type1_type2(
 
     stats["total_documents"] = len(documents)
     return documents, stats
-
-
-if __name__ == "__main__":
-    # Simple test when run directly
-    import sys
-    sys.path.append(os.path.join(os.path.dirname(__file__), "..", ".."))
-    docs, stats = load_documents_from_type1_type2(
-        r"..\..\畢業專題_爬蟲\type1",
-        r"..\..\畢業專題_爬蟲\type2",
-    )
-    print(f"Loaded {len(docs)} documents")
-    print(f"Stats: {stats}")

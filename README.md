@@ -1,159 +1,139 @@
 # 資科萬事通 V6
 
-此 `v6-only` 分支僅提供 **FAQ → Semantic Cache → Dense RAG → Speculative Decoding** 單輪問答。歷史 V1～V5 與研究資料留在 `rh`，本分支不提供其他版本啟動模式。
+目前正式架構為 **FAQ → Semantic Cache → Type1／Type2 Dense RAG → Cloud API**。三個服務共用程式、BGE-M3、FAISS 及唯一正式 Prompt `baseline_senior`。FAQ／Cache 命中直接回答，雙層 Miss 才呼叫 Cloud API；Cloud 模式不載入本機 Llama Draft／Target。
 
-獨立部署版本不等於答案已人工核准或完整 SD Lossless 通過：FAQ、Cache 維持 Experimental 安全規則及尚未校準的門檻，自動快取標記為 `unverified`。
+| 正式服務 | Provider／Model ID | Port | 設定範本 |
+|---|---|---|---|
+| Groq GPT-OSS 20B | `groq`／`openai/gpt-oss-20b` | 8000 | `experiments/configs/integrated_baseline_v1.cloud.groq.gpt_oss_20b.json` |
+| NVIDIA Lightning | `nvidia`／`nvidia/nemotron-3.5-lightning-30b-a3b` | 8001 | 由通用 `experiments/configs/integrated_baseline_v1.cloud.nvidia.json` 建立 local，再指定 Lightning |
+| NVIDIA Bolt E4B | `nvidia`／`stg/nvidia/nemotron-3.5-bolt-e4b` | 8002 | `experiments/configs/integrated_baseline_v1.cloud.nvidia.bolt_e4b.json` |
 
-## 架構與必要模組
+Bolt 的直接 gateway 範本使用 `stg/`，程式不自動改寫 Model ID。Lightning／Bolt 的 `cloud.generation.enable_thinking: false` 轉成 HTTP Body 的 `chat_template_kwargs`。Groq GPT-OSS 的 `reasoning_effort` 不套用到 Nemotron。
 
-```text
-POST /chat → 共用 BGE-M3（同題只計算一次 Embedding）
-           → FAQ / 記憶體 FAISS → 命中直接回答
-           → Semantic Cache   → 命中直接回答
-           → Type1、Type2 Dense RAG
-           → Llama 1B Draft 候選 → Llama 3B Target 驗證
-           → 相同輸入的額外 Target Greedy Token 一致性檢查
-           → 回答；符合原有寫入條件才自動加入 Cache
-```
-
-FAQ 命中不查 Cache，也不呼叫 Draft/Target；Cache 命中不呼叫生成模型。Token 對照相同使用 SD 答案；不同時使用當次已完成的 Target Greedy 答案備援，不再生成第三次。此時 `lossless_status=failed`、`token_mismatch=true`、`final_generation_source=target_greedy_fallback`，不能算作 SD 驗證成功或加速成果。Cache 只嘗試保存最終答案，仍受原有資格與截斷檢查限制；Greedy 生成失敗或答案空白仍拒絕回傳與快取。
+## 目錄與依賴
 
 ```text
 baseline_api/
-  server.py                    # 唯一 API、六項終端機輸出、固定 CSV
-  integrated_chat.py           # V6 共用路由 runtime
-  speculative_chat.py          # 選用 V6 CLI，與 API 共用流程
-  speculative.py               # SD Adapter 與 Greedy 對照
-  faq.py / faq_data.py          # 唯一 FAQ CSV 載入與接受規則
-  cache.py                     # 快取安全規則、期限、資源保護
-  client_example.py            # HTTP 呼叫範例，不操作硬體
+  server.py                 # 共用 API、六項終端機資訊、追加歷史 CSV
+  chat.py                   # 唯一 HTTP 互動入口
+  integrated_chat.py        # 共用 FAQ → Cache → RAG runtime
+  cloud.py                  # 共用 Groq／NVIDIA Adapter
+  faq.py、faq_data.py        # FAQ 載入與安全接受
+  cache.py、timing_output.py # Cache、資源驗證與計時
+  speculative.py            # 本機研究比較支援
 experiments/
-  baselines/rag_baseline/       # RAG、完整 Prompt、索引建置
-  baselines/faq_semantic_matching/ # FAQMatcher 及必要載入依賴
-  algorithms/semantic_cache/    # AnswerCache
-  algorithms/speculative_decoding/ # 原有 Target 驗證引擎
-  shared/                      # 模型、Embedding、FAISS、資料與身分驗證
-  configs/integrated_baseline_v1.experimental.speculative.json
-  datasets/                    # 唯一138筆 FAQ CSV
-  models/                      # 本機模型，Git 忽略
-  vector_stores/                # 本機索引，Git 忽略
-  results/                     # 執行紀錄，Git 忽略
-畢業專題_爬蟲/type1、type2/       # 原始知識來源
+  baselines/rag_baseline/    # RAG、prompts.py、build_index.py
+  baselines/faq_semantic_matching/ # FAQMatcher
+  algorithms/semantic_cache/ # RAM／FAISS Cache 核心
+  algorithms/speculative_decoding/ # 保留研究比較與結果重現
+  shared/                   # A0Adapter、Embedding、FAISS、檢索與索引驗證
+  configs/                  # 範本；*.local.json 不進 Git
+  datasets/                 # 正式138筆 FAQ
+  vector_stores/、results/  # 本機索引及紀錄
+tests/
+  questions/                # 固定200題及預期資訊
+  run_v6_questions.py        # HTTP 批次測試、即時儲存及續跑
+  test_*.py                 # CPU／Mock 回歸測試
+  results/                  # 真實結果與 State，必須保留
+畢業專題_爬蟲/type1、type2/     # 原始知識，保留相對路徑
 ```
 
-`shared/index_chunk_reference.py` 保留從舊 A4 建置器逐字抽取的分塊參考函式，供 Dense Index 完整性檢查使用，不是 Hybrid RAG 推論。FAQ Matcher 由 `FAQFallback` 注入 CSV 與共用 Embedding；舊 JSONL 載入器及磁碟索引入口已移除。SD 的 `prompt_lookup.py` 是引擎條件式依賴；V6 不啟用 Prompt Lookup。
+`server.py → IntegratedQA → FAQFallback／ReviewedCacheA0 → A0Adapter → RAGPipeline → CloudLLM` 是正式呼叫鏈。`shared/evaluation.py` 只保留 RAG／索引建置使用的 timer。`build_index.py`、來源解析與索引完整性工具須保留。
 
-## 模型、環境與安裝
+## 安裝與必要資料
 
-- 建議 Python 3.11，優先使用原本已驗證的 Windows GPU 環境。
-- 原始 BAAI/bge-m3：FP32、L2 正規化、512 tokens；維持範本指定 revision 與內容 Hash。
-- Target：本機 Meta Llama-3.2-3B-Instruct。
-- Draft：本機 Meta Llama-3.2-1B-Instruct。
-- 現有 Type1/Type2 Dense FAISS 索引：`index.faiss`、`index.pkl`，以及原有版本與建置身分檔。
-- 現有 SD Guard 僅接受 Transformers **5.16.1**；不相容直接報錯，不回退成一般生成。
-
-新環境安裝範例；PyTorch CUDA wheel 須配合驅動，不必重裝原本已驗證的環境：
+優先沿用已驗證的 GPU 環境；新環境建議 Python 3.11，先依驅動安裝適合的 PyTorch，再安裝依賴：
 
 ```powershell
-py -3.11 -m venv .venv
-.\.venv\Scripts\Activate.ps1
 python -m pip install -r experiments/requirements.txt -r baseline_api/requirements.txt
 python -m pip check
 ```
 
-開發端未實際安裝此 GPU 套件組合。模型須先依授權取得；程式只離線載入，不自動下載。Target、Draft、BGE 與 Cache 同時駐留，不保證 24GB VRAM 足夠，OOM 不會偷偷改精度。
-
-### 第一次部署：取得模型與建立 FAQ 索引
-
-已有原本驗證過的模型時，直接複製完整模型目錄並填入 local 設定，不必重新下載。新部署須先在 Hugging Face 取得兩個 Meta Llama 模型的存取授權，再於**部署電腦**執行以下下載步驟；這與服務本身的離線載入分開：
+Cloud 仍需原始 BGE-M3（FP32、L2 正規化、512 tokens），維持設定中的 revision 與內容 Hash。新部署可另行下載；服務本身只載入本機模型：
 
 ```powershell
-python -c "from huggingface_hub import login; login()"
 python -c "from huggingface_hub import snapshot_download; snapshot_download('BAAI/bge-m3', revision='5617a9f61b028005a4858fdac845db406aefb181', local_dir='LOCAL_MODELS/bge-m3')"
-python -c "from huggingface_hub import snapshot_download; snapshot_download('meta-llama/Llama-3.2-3B-Instruct', local_dir='LOCAL_MODELS/Llama-3.2-3B-Instruct')"
-python -c "from huggingface_hub import snapshot_download; snapshot_download('meta-llama/Llama-3.2-1B-Instruct', local_dir='LOCAL_MODELS/Llama-3.2-1B-Instruct')"
 ```
 
-新下載的 Llama 預設使用模型儲存庫當時版本；若要重現既有部署，使用既有模型副本或明確加入既有身分紀錄中的 `revision`，不要把新下載等同於舊模型版本。BGE 仍須通過既有內容 Hash，不能降低驗證以配合下載結果。不要把 Hugging Face 存取權杖寫入設定或 Git。
-
-V6 唯一 FAQ 題庫為 `experiments/datasets/faq_精簡問答_138筆.csv`，只有「問題、答案」兩欄，共138筆。FAQ 不使用人工審核狀態或舊 ID 對照，不需要額外審核／對照檔。啟動時 `FAQFallback` 讀取最新 CSV，驗證欄位、題數、問題唯一性及內容 Hash，使用共用原始 BGE-M3 建立一次**記憶體 IndexFlatIP**；問題向量與答案來自同一份載入快照。FAQ 不保存或載入磁碟索引，不會自動覆寫題庫。
-
-修改 FAQ 後必須重新啟動 API，才會讀取新版並重建記憶體索引；請先停止服務再編輯，執行中的資源保護會防止題庫被修改。門檻0.90、Top-1／Top-2分差0.05、數字與有限詞彙意圖檢查保持不變，命中直接回傳CSV答案，未命中繼續進入Cache。移除人工審核依賴不代表答案已被自動證明正確。
-
-從舊部署同步時，請刪除 GPU `.local.json` 內 `faq.review_file` 欄位，保留其他模型、索引、門檻與路徑；舊欄位會被設定驗證拒絕。可先執行無GPU的載入／索引替身測試：
+已有可用 Dense Index 時直接沿用，不需重建。沒有時，從保留的 Type1／Type2 原始資料建立：
 
 ```powershell
-python -B -m unittest discover -s tests -p test_faq_csv.py -v
+python -m experiments.baselines.rag_baseline.build_index --offline --embedding-model-path LOCAL_MODELS/bge-m3 --device cuda --index-dir experiments/vector_stores/type1_type2_bge_m3_v1
 ```
 
-保留 `畢業專題_爬蟲/type1/`、`type2/` 的原始檔案與相對路徑。無關爬蟲及舊研究入口已移除，部署服務只使用這兩個知識資料目錄。
+加上 `--check-only` 可驗證現有索引。保留 `index.faiss`、`index.pkl`、版本及建置身分檔。建置會執行 Embedding，不是靜態檢查。
+
+唯一 FAQ 為 `experiments/datasets/faq_精簡問答_138筆.csv`，只有「問題、答案」兩欄、共138筆，不依賴審核 CSV。API 啟動時讀取最新快照，與共用 BGE 建立一次記憶體 IndexFlatIP，不保存磁碟 FAQ 索引。更新 FAQ 後須重啟 API。
+
+FAQ threshold 0.90、min_margin 0.05；Cache threshold 0.90、LRU容量128、寫入起算TTL3600秒、RAM、Experimental自動寫入，重啟清空。門檻尚未校準，自動快取標記 `unverified`，不等於已人工驗證。
 
 ## 本機設定與啟動
 
-保留範本，只建立本機設定；若 local 已存在，不要覆寫：
+已有 GPU `.local.json` 時直接沿用，不覆寫路徑或生成參數。首次部署可從對應範本建立 local，以下以 Bolt 為例：
 
 ```powershell
-$local = 'experiments/configs/integrated_baseline_v1.experimental.speculative.local.json'
-if (Test-Path $local) { throw '本機設定已存在，請直接檢查原檔，勿覆寫' }
-Copy-Item experiments/configs/integrated_baseline_v1.experimental.speculative.json $local
+$local = 'experiments/configs/integrated_baseline_v1.cloud.nvidia.bolt_e4b.local.json'
+if (Test-Path $local) { throw '本機設定已存在，請檢查原檔，勿覆寫' }
+Copy-Item experiments/configs/integrated_baseline_v1.cloud.nvidia.bolt_e4b.json $local
 ```
 
-編輯 local 的 `model`、`bge`、`knowledge_index`、`speculative.draft_model` 指向本機資源，路徑可相對於專案根目錄。保留以下參數：
+編輯 `bge`、`knowledge_index` 指向本機資源，`prompt_version` 維持 `baseline_senior`。Groq local 使用同名 `.gpt_oss_20b.local.json`。Lightning 使用 `integrated_baseline_v1.cloud.nvidia.local.json`；通用 NVIDIA 範本目前是 Llama 8B，**不是 Lightning 範本**。首次建立 Lightning local 時須明確指定表中的 Lightning `cloud.model`，並在 `cloud.generation` 加入 `"enable_thinking": false`；其他參數以實際已驗證的本機設定為準。
 
-- Prompt：唯一正式版本 `baseline_senior`，包含語音回答、資料正確性、互動與固定回答規則，不提供舊版本選擇。GPU 的既有 local 設定不會自動跟隨範本更新，請只將 `prompt_version` 改為 `baseline_senior`，保留原本模型與索引路徑。既有測試結束後才能同步並重啟；不同 Prompt 的結果不可視為同一輪連續測量。
-- FAQ：Experimental、threshold 0.9、min_margin 0.05。
-- Cache：Experimental、自動寫入、threshold 0.9、容量128、TTL3600秒、不持久化。
-- Draft tokens：4；`verify_greedy=true`，不可停用 Token 一致性 Guard。
-
-完整 System Prompt 在 `experiments/baselines/rag_baseline/prompts.py`，以 `{context}` 填入檢索內容，沒有傳入對話歷史。100字目前是 Prompt 約束及超長觀測，不會直接截斷回答。
-
-預設 FP16 沿用原設定；不同前向路徑仍可能產生 Token 分歧，Guard 會記錄失敗並使用已完成的 Target Greedy 備援，不代表分歧根因已修復。另行使用 FP32 時，既有政策會停用 TF32，但仍須驗證 VRAM 與 Token 等價性。
-
-GPU PowerShell：
+金鑰只在服務視窗的環境變數設定，不寫入 JSON、程式或 Git：
 
 ```powershell
-Set-Location "C:\Users\rsy\Desktop\SCU_Kebbi"
-python -m baseline_api.server --config experiments/configs/integrated_baseline_v1.experimental.speculative.local.json --host 127.0.0.1 --port 8000
+$env:GROQ_API_KEY = Read-Host 'Groq API Key'
+# NVIDIA 的服務視窗使用：
+$env:NVIDIA_API_KEY = Read-Host 'NVIDIA API Key'
 ```
 
-另一個視窗測試：
+依需要在各自 PowerShell 視窗啟動，一個服務只使用一個 worker，不加 reload：
 
 ```powershell
-Invoke-RestMethod http://127.0.0.1:8000/health
-$body = @{question="東吳大學資料科學系的聯絡信箱是什麼？"} | ConvertTo-Json
-Invoke-RestMethod http://127.0.0.1:8000/chat -Method Post -ContentType "application/json; charset=utf-8" -Body ([Text.Encoding]::UTF8.GetBytes($body))
+python -m baseline_api.server --config experiments/configs/integrated_baseline_v1.cloud.groq.gpt_oss_20b.local.json --host 127.0.0.1 --port 8000
+python -m baseline_api.server --config experiments/configs/integrated_baseline_v1.cloud.nvidia.local.json --host 127.0.0.1 --port 8001
+python -m baseline_api.server --config experiments/configs/integrated_baseline_v1.cloud.nvidia.bolt_e4b.local.json --host 127.0.0.1 --port 8002
 ```
 
-`/health` 載入時503，ready 後200。`/chat` 只接收 `question`，保留 `answer`、`success`、`answer_source`、`stage_timings`、`speculative` 等原有欄位。單 worker 依序執行，忙碌時503，不堆積 GPU 請求。Ctrl+C 停止。不要使用多 worker 或 reload 重複載入模型。外部電腦連線的監聽位址與防火牆由部署人員另行設定。
-
-選用非 API 的 V6 CLI：
+同時啟動三個服務時，各程序各自載入 BGE／索引與 RAM Cache，先確認 VRAM。互動工具只呼叫本機 API：
 
 ```powershell
-python -m baseline_api.speculative_chat --config experiments/configs/integrated_baseline_v1.experimental.speculative.local.json
+python -X utf8 -m baseline_api.chat --url http://127.0.0.1:8000
+python -X utf8 -m baseline_api.chat --url http://127.0.0.1:8001
+python -X utf8 -m baseline_api.chat --url http://127.0.0.1:8002
 ```
 
-## 紀錄與計時
+輸入 `exit`、`quit`、`退出` 結束。每題單輪，沒有對話歷史。`GET /health` 載入中503、ready後200，顯示 Provider／Model／Prompt及金鑰是否設定，不顯示金鑰。`POST /chat` 接收 `{"question":"問題"}`。忙碌時拒絕併發推論；逾時後不要直接重送。
 
-每筆成功 HTTP 問答自動追加至 **`experiments/results/api_logs/v6_chat_history.csv`**，無須 `--run-dir`。UTF-8 BOM、12欄，處理逗號、引號及換行，重啟不清空。終端機顯示問題、答案、來源、各階段耗時、總耗時及 Output Tokens。
+## 紀錄與200題測試
 
-FAQ/Cache 命中沒有新 LLM Token，Output Tokens 與未執行的生成階段留空。沿用既有測量，Cache 欄為查詢加寫入耗時。總耗時使用共用引擎的 `total_seconds`，排除初次載入及 CSV 寫入，包含額外 Greedy 驗證；不能將它當成純 SD 效能。
+| 服務 | API 歷史 CSV | 批次 CSV／State 前綴 |
+|---|---|---|
+| Groq | `experiments/results/api_logs/v6_cloud_chat_history.csv` | `tests/results/v6_groq_test_results` |
+| Lightning | `experiments/results/api_logs/v6_nvidia_chat_history.csv` | `tests/results/v6_nvidia_test_results` |
+| Bolt | `experiments/results/api_logs/v6_nvidia_bolt_chat_history.csv` | `tests/results/v6_nvidia_bolt_test_results` |
 
-CSV 欄位不變。備援回答的來源為 `RAG + Target Greedy Fallback`，Output Tokens 記錄最終 Greedy 輸出長度；SD 與 Greedy 耗時分開保留。API 的 `answer_source` 仍是 `rag`，細分來源與 mismatch 狀態在既有 `speculative` 物件內。120題執行器接受這個新來源值，仍可讀取先前的成功列，不改寫舊結果。
+結果為 `.csv`、續跑檔為 `.state.json`。成功回答追加 UTF-8 BOM CSV，不因重啟清空；CSV writer 處理逗號、引號及換行。Cloud 耗時含網路與雲端推論，不能當成純模型生成時間，SD／Greedy留空。終端機保留問題、答案、來源、階段耗時、總耗時、Output Tokens。可選 `--run-dir experiments/results/<全新目錄>` 保存設定、身分與 JSONL，既有目錄不覆寫。
 
-CSV 有寫入鎖、防止同一請求重複追加與欄位檢查。失敗回傳 `csv_recording_failed`，不宣稱紀錄成功。HTTP timeout 後才完成的推論不會當成成功 HTTP 問答追加 CSV。
-
-需要詳細證據時，啟動命令加上 `--run-dir experiments/results/v6_api_<新的唯一名稱>`，保存設定、身分、Token、錯誤及原始 JSONL。不可用舊目錄覆寫。候選總數、接受 Token 數及接受率無可靠統計時為不可用，不以 forward 次數推估。
-
-## 索引重建與保護範圍
-
-已有可用索引時不重建。必要時沿用原建置器及512/128分塊設定：
+API ready 後選擇相同模型、設定與 Port；以下會實際消耗雲端額度：
 
 ```powershell
-python -m experiments.baselines.rag_baseline.build_index --offline --embedding-model-path "<本機BGE目錄>" --device cuda --index-dir experiments/vector_stores/type1_type2_bge_m3_v1
+python -X utf8 tests/run_v6_questions.py --groq --base-url http://127.0.0.1:8000 --timeout 180
+python -X utf8 tests/run_v6_questions.py --nvidia --nvidia-config experiments/configs/integrated_baseline_v1.cloud.nvidia.local.json --base-url http://127.0.0.1:8001 --timeout 180
+python -X utf8 tests/run_v6_questions.py --nvidia-bolt --nvidia-config experiments/configs/integrated_baseline_v1.cloud.nvidia.bolt_e4b.local.json --base-url http://127.0.0.1:8002 --timeout 180
 ```
 
-增加 `--check-only` 只驗證現有索引。原始知識、FAQ及審核狀態、Prompt、模型與索引不因整理而修改。`.local.json`、模型、索引及結果不得加入 Git；忽略檔案不表示已備份。
+固定 A35、B35、C35、D35、E30、F30，共200題，保留順序與重複題。每題成功後立即 flush／fsync CSV、更新 State。Cloud 再次執行會自動續跑，也可加 `--resume`。結果不明的 Timeout 安全停止，人工確認歷史後才可用 `--resume --retry-uncertain`。測試時不要另送互動問題、重啟 API 或清空 Cache。
 
-## 驗證界線
+正常題間隔 Groq10秒、Lightning20秒、Bolt0秒，可用 `--interval` 調整。Bolt 安全重試等待5秒；429遵守上游較長恢復時間。Groq／Lightning維持原策略。重試有上限，明確4xx、每日額度耗盡或不確定請求停止並保留進度。Bolt以完整 JSON 設定 SHA-256核對 Server；Groq／Lightning沿用 Provider／Model檢查。
 
-開發端只做 CPU 語法、Import、CLI、設定、來源完整性、替身分流／HTTP／CSV 測試。真實 Llama 相容性、VRAM、Token 完全一致、回答品質及速度仍須 GPU 實測；CPU 通過不代表這些項目通過。
+## 維護與驗證界線
+
+```powershell
+python -B -X utf8 -m unittest discover -s tests -p 'test_*.py' -q
+git diff --check
+```
+
+CPU 測試使用替身與暫存目錄，不呼叫真實 Cloud API。既有 Prompt 測試包含全文雜湊與政策文字斷言；正式 Prompt 另行修改後，這些測試可能失敗，不能自動修改 Prompt 或放寬斷言。Prompt 文字不保證模型回答品質；程式不另行截斷答案。
+
+本機 SD＋Greedy、SD Only、3B Only 設定與回歸測試保留供研究比較／舊結果重現，不是上述三個正式 Cloud 服務。GLM／Mistral專用範本與旗標已移除。模型、索引、`.local.json`、金鑰與歷史結果不應加入 Git；忽略規則不等於備份，不要用 `git clean` 清除本機研究資料。

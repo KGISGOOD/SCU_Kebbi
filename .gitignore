@@ -14,6 +14,7 @@ experiments/models/
 
 # Machine-local algorithm resource paths; keep example configs tracked.
 /experiments/results/
+/tests/results/
 /experiments/configs/*.local.json
 *.local.json
 

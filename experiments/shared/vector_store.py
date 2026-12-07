@@ -251,9 +251,3 @@ class FAISSVectorStore:
     def get_document_count(self) -> int:
         """Get the number of documents in the store."""
         return len(self.docstore) if self.docstore else 0
-
-
-if __name__ == "__main__":
-    # Simple test
-    store = FAISSVectorStore(embedding_dim=384, index_path="test_index")
-    print(f"Vector store initialized at {store.index_path}")

@@ -185,19 +185,3 @@ def create_pipeline_from_config() -> RAGPipeline:
     )
 
     return pipeline
-
-
-if __name__ == "__main__":
-    # Simple test (will fail if index not built or model not available)
-    try:
-        pipeline = create_pipeline_from_config()
-        print("Pipeline created successfully")
-        if pipeline.vector_store.get_document_count() > 0:
-            print(f"Vector store contains {pipeline.vector_store.get_document_count()} documents")
-            # Test retrieval
-            docs, scores = pipeline.retrieve("測試問題")
-            print(f"Retrieved {len(docs)} documents for test query")
-        else:
-            print("Vector store is empty - please build index first")
-    except Exception as e:
-        print(f"Failed to create pipeline: {e}")

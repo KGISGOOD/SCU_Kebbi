@@ -98,15 +98,3 @@ def get_embedder(
 ) -> BGEM3Embedder:
     """Factory function to get an embedder instance."""
     return BGEM3Embedder(model_name=model_name, device=device, batch_size=batch_size)
-
-
-if __name__ == "__main__":
-    # Simple test
-    embedder = BGEM3Embedder()
-    test_texts = ["Hello world", "這是測試"]
-    embeddings = embedder.encode(test_texts)
-    print(f"Embedding shape: {embeddings.shape}")
-    print(f"First embedding (first 5 dims): {embeddings[0][:5]}")
-    # Check normalization
-    norms = np.linalg.norm(embeddings, axis=1)
-    print(f"Embedding norms: {norms}")

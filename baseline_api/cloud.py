@@ -27,23 +27,9 @@ NVIDIA_EXPERIMENTS = {
         'models': ('nvidia/nemotron-3.5-bolt-e4b', 'stg/nvidia/nemotron-3.5-bolt-e4b'),
         'config_stem': 'integrated_baseline_v1.cloud.nvidia.bolt_e4b',
     },
-    'glm': {
-        'models': ('z-ai/glm-5.3-flash',),
-        'config_stem': 'integrated_baseline_v1.cloud.nvidia.glm_5_3_flash',
-    },
-    'mistral': {
-        'models': ('mistralai/mistral-large-4-1t-a52b',),
-        'config_stem': 'integrated_baseline_v1.cloud.nvidia.mistral_large_4',
-    },
 }
 NVIDIA_THINKING_MODELS.update(NVIDIA_EXPERIMENTS['bolt']['models'])
 NVIDIA_REASONING_VALUES = {model: ('low', 'medium', 'high') for model in NVIDIA_REASONING_MODELS}
-NVIDIA_REASONING_VALUES['mistralai/mistral-large-4-1t-a52b'] = ('none', 'high')
-# GLM's model card describes low/high/max and chat-template clear_thinking,
-# but the HOSTED request schema lists neither reasoning_effort nor template kwargs:
-# https://docs.api.nvidia.com/nim/reference/z-ai-glm-5-3-flash-infer
-# Do not guess wire fields from a self-hosted/upstream template. The GLM profile
-# sends only confirmed common fields and does NOT claim low reasoning is active.
 
 
 def nvidia_variant(model):
@@ -171,7 +157,7 @@ def validate_cloud(config):
         allowed = ({model: ('low', 'medium', 'high') for model in GROQ_GPT_OSS_MODELS}
                    if options['provider'] == 'groq' else NVIDIA_REASONING_VALUES)
         if options['model'] not in allowed:
-            raise ValueError('reasoning_effort is not confirmed for this hosted provider/model; GLM overrides are deliberately omitted')
+            raise ValueError('reasoning_effort is not confirmed for this hosted provider/model')
         if params['reasoning_effort'] not in allowed[options['model']]:
             raise ValueError('invalid reasoning_effort for selected provider/model: ' + options['model'])
     for key, lower, upper in [('temperature', 0, 1), ('top_p', 0, 1)]:

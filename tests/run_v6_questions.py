@@ -671,7 +671,7 @@ def main():
                           help='NVIDIA %s，獨立 CSV/state，綁定模型與完整設定' % variant)
     parser.add_argument('--nvidia-config', type=Path, help='NVIDIA API 使用的 JSON；預設優先選 .local.json，否則範本')
     parser.add_argument('--interval', type=float, default=None,
-                        help='Cloud 題間秒數：Bolt/GLM/Mistral 預設0，Groq 預設10，Lightning 預設20；可自行指定')
+                        help='Cloud 題間秒數：Bolt 預設0，Groq 預設10，Lightning 預設20；可自行指定')
     parser.add_argument('--history-file', type=Path, default=None,
                         help='API 實際歷史 CSV；遠端 API 必須提供可讀取的共用路徑')
     parser.add_argument('--timeout', type=float, default=180)
