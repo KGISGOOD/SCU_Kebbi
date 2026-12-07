@@ -24,7 +24,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StrictStr
 from baseline_api.timing_output import seconds_text, timing_json, executed_stage_timings
-from baseline_api.cloud import CloudError
+from baseline_api.cloud import CloudError, nvidia_history_filename, nvidia_variant
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -226,10 +226,15 @@ def create_app(config_path, run_dir=None):
     from experiments.baselines.rag_baseline.prompts import PROMPT_VERSION
     selected_prompt = config.get("prompt_version", PROMPT_VERSION)
     cloud_mode = 'cloud' in config
+    nvidia_experiment = nvidia_variant(config['cloud']['model']) if cloud_mode and config['cloud']['provider'] == 'nvidia' else None
+    cloud_config_sha256 = None
+    if nvidia_experiment:
+        from experiments.shared.identity import fingerprint
+        cloud_config_sha256 = fingerprint(config)
     api_mode = ('integrated_cloud' if cloud_mode else
                 'integrated_speculative_sd_only' if config['speculative'].get('mode', 'verified') == 'sd_only'
                 else 'integrated_3b_only' if config['speculative'].get('mode') == '3b_only' else 'integrated_speculative')
-    history_filename = ('v6_nvidia_chat_history.csv' if cloud_mode and config['cloud']['provider'] == 'nvidia' else
+    history_filename = (nvidia_history_filename(config['cloud']['model']) if cloud_mode and config['cloud']['provider'] == 'nvidia' else
                         'v6_cloud_chat_history.csv' if cloud_mode else
                         'v6_sd_only_chat_history.csv' if api_mode == 'integrated_speculative_sd_only'
                         else 'v6_3b_only_chat_history.csv' if api_mode == 'integrated_3b_only' else 'v6_chat_history.csv')
@@ -340,6 +345,8 @@ def create_app(config_path, run_dir=None):
                                      "loaded_prompt_version": state.adapter.adapter.identity["prompt_version"] if ready else None,
                                      "greedy_verification_enabled": config.get('speculative', {}).get('verify_greedy', False),
                                      "speculative_decoding_enabled": config.get('speculative', {}).get('enabled', False),
+                                     **({'cloud_config_sha256': cloud_config_sha256,
+                                         'nvidia_experiment': nvidia_experiment} if nvidia_experiment else {}),
                                      **({'provider': config['cloud']['provider'], 'model': config['cloud']['model'],
                                          'api_key_configured': bool(os.environ.get(
                                              {'groq': 'GROQ_API_KEY', 'nvidia': 'NVIDIA_API_KEY'}[config['cloud']['provider']], '').strip())}

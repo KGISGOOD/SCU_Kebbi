@@ -19,6 +19,42 @@ GROQ_GPT_OSS_MODELS = {'openai/gpt-oss-20b', 'openai/gpt-oss-120b'}
 # two models. This is NOT a blanket permission for other NVIDIA reasoning models.
 NVIDIA_REASONING_MODELS = {'openai/gpt-oss-20b', 'openai/gpt-oss-120b'}
 NVIDIA_THINKING_MODELS = {'nvidia/nemotron-3.5-lightning-30b-a3b'}
+# One registry for API history routing, CLI selection and batch output paths.
+# Bolt: Build adds stg/ automatically; direct gateway calls require the prefix.
+# Keep BOTH documented IDs explicit; never silently rewrite a configured ID.
+NVIDIA_EXPERIMENTS = {
+    'bolt': {
+        'models': ('nvidia/nemotron-3.5-bolt-e4b', 'stg/nvidia/nemotron-3.5-bolt-e4b'),
+        'config_stem': 'integrated_baseline_v1.cloud.nvidia.bolt_e4b',
+    },
+    'glm': {
+        'models': ('z-ai/glm-5.3-flash',),
+        'config_stem': 'integrated_baseline_v1.cloud.nvidia.glm_5_3_flash',
+    },
+    'mistral': {
+        'models': ('mistralai/mistral-large-4-1t-a52b',),
+        'config_stem': 'integrated_baseline_v1.cloud.nvidia.mistral_large_4',
+    },
+}
+NVIDIA_THINKING_MODELS.update(NVIDIA_EXPERIMENTS['bolt']['models'])
+NVIDIA_REASONING_VALUES = {model: ('low', 'medium', 'high') for model in NVIDIA_REASONING_MODELS}
+NVIDIA_REASONING_VALUES['mistralai/mistral-large-4-1t-a52b'] = ('none', 'high')
+# GLM's model card describes low/high/max and chat-template clear_thinking,
+# but the HOSTED request schema lists neither reasoning_effort nor template kwargs:
+# https://docs.api.nvidia.com/nim/reference/z-ai-glm-5-3-flash-infer
+# Do not guess wire fields from a self-hosted/upstream template. The GLM profile
+# sends only confirmed common fields and does NOT claim low reasoning is active.
+
+
+def nvidia_variant(model):
+    return next((name for name, spec in NVIDIA_EXPERIMENTS.items() if model in spec['models']), None)
+
+
+def nvidia_history_filename(model):
+    variant = nvidia_variant(model)
+    return 'v6_nvidia_%s_chat_history.csv' % variant if variant else 'v6_nvidia_chat_history.csv'
+
+
 LOG = logging.getLogger('baseline_api.cloud')
 REQUEST_HEADERS = {'Content-Type': 'application/json', 'Accept': 'application/json',
                    'User-Agent': 'SCU-Kebbi-V6/1.0'}
@@ -128,15 +164,16 @@ def validate_cloud(config):
         raise ValueError('Cloud generation requires temperature/top_p; reasoning options must match documented provider/model support')
     if 'enable_thinking' in params:
         if options['provider'] != 'nvidia' or options['model'] not in NVIDIA_THINKING_MODELS:
-            raise ValueError('enable_thinking is supported here only for NVIDIA Nemotron 3.5 Lightning 30B A3B')
+            raise ValueError('enable_thinking requires a documented NVIDIA Lightning or Bolt model ID')
         if type(params['enable_thinking']) is not bool:
             raise ValueError('enable_thinking must be a JSON boolean, true or false')
     if 'reasoning_effort' in params:
-        allowed = {'groq': GROQ_GPT_OSS_MODELS, 'nvidia': NVIDIA_REASONING_MODELS}
-        if options['model'] not in allowed[options['provider']]:
-            raise ValueError('reasoning_effort requires a documented Groq/NVIDIA openai/gpt-oss-20b or openai/gpt-oss-120b endpoint')
-        if params['reasoning_effort'] not in ('low', 'medium', 'high'):
-            raise ValueError('GPT-OSS reasoning_effort must be low, medium or high')
+        allowed = ({model: ('low', 'medium', 'high') for model in GROQ_GPT_OSS_MODELS}
+                   if options['provider'] == 'groq' else NVIDIA_REASONING_VALUES)
+        if options['model'] not in allowed:
+            raise ValueError('reasoning_effort is not confirmed for this hosted provider/model; GLM overrides are deliberately omitted')
+        if params['reasoning_effort'] not in allowed[options['model']]:
+            raise ValueError('invalid reasoning_effort for selected provider/model: ' + options['model'])
     for key, lower, upper in [('temperature', 0, 1), ('top_p', 0, 1)]:
         value = params[key]
         if type(value) not in (int, float) or not math.isfinite(value) or not lower <= value <= upper or (key == 'top_p' and value == 0):

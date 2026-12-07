@@ -20,6 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from baseline_api.timing_output import seconds_text, timing_json
+from baseline_api.cloud import NVIDIA_EXPERIMENTS, nvidia_history_filename, nvidia_variant
+from experiments.shared.identity import fingerprint
 FILES = [('A', 'A_standard.csv', 35), ('B', 'B_similar_same.csv', 35),
          ('C', 'C_similar_different.csv', 35), ('D', 'D_no_answer.csv', 35),
          ('E', 'E_unrelated.csv', 30), ('F', 'F_ambiguous.csv', 30)]
@@ -35,16 +37,22 @@ THREE_B_HISTORY_HEADER[8] = 'Greedy 生成耗時（秒）'
 GROQ_API = 'groq'
 GROQ_MODEL = 'openai/gpt-oss-20b'
 NVIDIA_API = 'nvidia'
+NVIDIA_APIS = {NVIDIA_API} | {'nvidia_'+name for name in NVIDIA_EXPERIMENTS}
 GROQ_HISTORY_HEADER = list(HISTORY_HEADER)
 GROQ_HISTORY_HEADER[7] = 'Cloud API 請求耗時（秒）'
 GROQ_EXTRA_HEADER = ['Provider', 'Model ID', 'Reasoning Tokens', 'Finish Reason', 'HTTP Status',
                     'Provider 錯誤代碼', 'Provider 安全錯誤訊息', '重試次數']
 
 
-def run_paths(sd_only=False, three_b_only=False, groq=False, nvidia=False):
+def run_paths(sd_only=False, three_b_only=False, groq=False, nvidia=False, nvidia_variant=None):
     """Keep original defaults; SD Only has its own CSV, checkpoint and lock."""
-    if sum((sd_only, three_b_only, groq, nvidia)) > 1:
+    if sum((sd_only, three_b_only, groq, nvidia, nvidia_variant is not None)) > 1:
         raise ValueError('SD Only、3B Only、Groq 與 NVIDIA 不可同時選取')
+    if nvidia_variant is not None:
+        if nvidia_variant not in NVIDIA_EXPERIMENTS:
+            raise ValueError('unknown NVIDIA experiment')
+        return ('nvidia_'+nvidia_variant, ROOT/('tests/results/v6_nvidia_%s_test_results.csv' % nvidia_variant),
+                ROOT/('experiments/results/api_logs/v6_nvidia_%s_chat_history.csv' % nvidia_variant))
     if nvidia:
         return (NVIDIA_API, ROOT/'tests/results/v6_nvidia_test_results.csv',
                 ROOT/'experiments/results/api_logs/v6_nvidia_chat_history.csv')
@@ -61,22 +69,37 @@ def run_paths(sd_only=False, three_b_only=False, groq=False, nvidia=False):
             ROOT/'experiments/results/api_logs/v6_chat_history.csv')
 
 
-def nvidia_model(config_path=None):
+def nvidia_settings(config_path=None, variant=None):
+    if variant is not None and variant not in NVIDIA_EXPERIMENTS:
+        raise ValueError('unknown NVIDIA experiment')
     if config_path is None:
-        config_path = ROOT/'experiments/configs/integrated_baseline_v1.cloud.nvidia.local.json'
+        stem = NVIDIA_EXPERIMENTS[variant]['config_stem'] if variant else 'integrated_baseline_v1.cloud.nvidia'
+        config_path = ROOT/('experiments/configs/'+stem+'.local.json')
         if not config_path.exists():
-            config_path = ROOT/'experiments/configs/integrated_baseline_v1.cloud.nvidia.json'
+            config_path = ROOT/('experiments/configs/'+stem+'.json')
     path = Path(config_path)
     if not path.is_absolute():
         path = ROOT/path
-    options = json.loads(path.read_text(encoding='utf-8-sig')).get('cloud') or {}
+    settings = json.loads(path.read_text(encoding='utf-8-sig'))
+    options = settings.get('cloud') or {}
     if options.get('provider') != 'nvidia' or not isinstance(options.get('model'), str) or not options['model'].strip():
         raise ValueError('NVIDIA 測試必須指定包含 cloud.provider=nvidia 與明確 cloud.model 的 API 設定檔')
-    return options['model']
+    if variant and options['model'] not in NVIDIA_EXPERIMENTS[variant]['models']:
+        raise ValueError('所選 NVIDIA Model ID 與 --nvidia-%s 不符' % variant)
+    return settings
 
 
-def check_health(health, api_mode, model=None):
-    if api_mode in (GROQ_API, NVIDIA_API):
+def nvidia_model(config_path=None, variant=None):
+    return nvidia_settings(config_path,variant)['cloud']['model']
+
+
+def check_health(health, api_mode, model=None, config_sha256=None):
+    if api_mode in NVIDIA_APIS - {NVIDIA_API}:
+        if not config_sha256 or health.get('cloud_config_sha256') != config_sha256:
+            raise ValueError('API 實際載入設定與測試設定的 SHA-256 不符，拒絕混用結果')
+        if health.get('nvidia_experiment') != api_mode[len('nvidia_'):]:
+            raise ValueError('NVIDIA experiment 不符')
+    if api_mode == GROQ_API or api_mode in NVIDIA_APIS:
         provider = 'groq' if api_mode == GROQ_API else 'nvidia'
         model = GROQ_MODEL if api_mode == GROQ_API else model or nvidia_model()
         if (health.get('provider') != provider or health.get('model') != model
@@ -277,7 +300,7 @@ def groq_retry_delay(error, retries):
 
 
 def groq_submit(client, base_url, timeout, question, history, before, state, state_path, sleep,
-                provider='groq', model=GROQ_MODEL):
+                provider='groq', model=GROQ_MODEL, api_mode=None, config_sha256=None):
     retries, rate_retries, transient_retries = 0, 0, 0
     failure_key, last_error_key = provider+'_failure', provider+'_last_error'
     while True:
@@ -340,7 +363,7 @@ def groq_submit(client, base_url, timeout, question, history, before, state, sta
             state[failure_key]['retry_count'] = retries
             write_state(state_path,state)
             sleep(delay)
-            check_health(client(base_url,'GET','/health',min(timeout,15)),provider,model)
+            check_health(client(base_url,'GET','/health',min(timeout,15)),api_mode or provider,model,config_sha256)
             after = read_csv(history,GROQ_HISTORY_HEADER)
             if after != before:
                 return recovered_groq(before,after,question,provider,model),retries
@@ -381,18 +404,26 @@ def exclusive(path):
 
 def run(plan, output, history, base_url, timeout=180, resume=False, restart=False,
         retry_uncertain=False, client=http_json, references=None, api_mode=VERIFIED_API,
-        interval=None, sleep=time.sleep, cloud_model=None):
+        interval=None, sleep=time.sleep, cloud_model=None, cloud_config_sha256=None):
     started = time.perf_counter()
-    cloud_test = api_mode in (GROQ_API,NVIDIA_API)
+    variant = api_mode[len('nvidia_'):] if api_mode in NVIDIA_APIS - {NVIDIA_API} else None
+    cloud_test = api_mode == GROQ_API or api_mode in NVIDIA_APIS
     if interval is None:
-        interval = 20 if api_mode == NVIDIA_API else 10
-    provider = api_mode if cloud_test else None
-    model = GROQ_MODEL if api_mode == GROQ_API else (cloud_model or nvidia_model()) if api_mode == NVIDIA_API else None
-    label = 'Groq' if provider == 'groq' else 'NVIDIA'
+        interval = 20 if api_mode in NVIDIA_APIS else 10
+    provider = 'nvidia' if api_mode in NVIDIA_APIS else 'groq' if api_mode == GROQ_API else None
+    model = GROQ_MODEL if api_mode == GROQ_API else (cloud_model or nvidia_model(variant=variant)) if api_mode in NVIDIA_APIS else None
+    label = 'Groq' if provider == 'groq' else 'NVIDIA' + (' '+variant if variant else '')
     failure_key, last_error_key = str(provider)+'_failure', str(provider)+'_last_error'
     recovery_key = str(provider)+'_recovery_forbidden'
-    if api_mode not in (VERIFIED_API, SD_ONLY_API, THREE_B_API, GROQ_API, NVIDIA_API):
+    if api_mode not in {VERIFIED_API, SD_ONLY_API, THREE_B_API, GROQ_API} | NVIDIA_APIS:
         raise ValueError('不支援的 API 模式')
+    if variant:
+        if model not in NVIDIA_EXPERIMENTS[variant]['models']:
+            raise ValueError('Model ID 與選取的 NVIDIA experiment 不符')
+        if not isinstance(cloud_config_sha256,str) or not re.fullmatch('[0-9a-f]{64}',cloud_config_sha256):
+            raise ValueError('新的 NVIDIA experiment 必須綁定完整 API 設定的 SHA-256')
+    elif api_mode == NVIDIA_API and nvidia_variant(model):
+        raise ValueError('此模型請使用 --nvidia-%s，避免寫入 Lightning 的結果' % nvidia_variant(model))
     if cloud_test and (type(interval) not in (int,float) or not math.isfinite(interval) or interval < 0):
         raise ValueError('interval 必須為有限且非負秒數')
     if cloud_test and client is http_json:
@@ -407,10 +438,10 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
     if resume and restart:
         raise ValueError('resume 與 restart 不可同時使用')
     preflight = None
-    if api_mode in (SD_ONLY_API, THREE_B_API, GROQ_API, NVIDIA_API):
+    if api_mode in {SD_ONLY_API, THREE_B_API, GROQ_API} | NVIDIA_APIS:
         # Refuse a wrong server before creating or overwriting SD Only results.
         preflight = client(base_url, 'GET', '/health', min(timeout, 15))
-        check_health(preflight, api_mode,model)
+        check_health(preflight, api_mode,model,cloud_config_sha256)
     output.parent.mkdir(parents=True, exist_ok=True)
     state_path = output.with_suffix('.state.json')
     with exclusive(output.with_suffix('.lock')):
@@ -418,6 +449,8 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
         expected = {'plan_sha256': digest, 'base_url': base_url, 'history_file': str(history), 'api_mode': api_mode}
         if cloud_test:
             expected.update(provider=provider,model=model)
+            if variant:
+                expected['cloud_config_sha256'] = cloud_config_sha256
             if restart and output.exists():
                 raise ValueError('Cloud 不覆寫既有成功答案；請使用自動續跑，或先自行保存既有結果')
             if output.exists() and not restart:
@@ -493,11 +526,13 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
                       (label,len(saved),time.perf_counter()-started,output),flush=True)
             return len(saved)
         if preflight is None:
-            check_health(client(base_url, 'GET', '/health', min(timeout, 15)), api_mode,model)
+            check_health(client(base_url, 'GET', '/health', min(timeout, 15)), api_mode,model,cloud_config_sha256)
         with output.open('a', encoding='utf-8', newline='') as stream:
             writer = csv.writer(stream)
             for index in range(len(saved), len(plan)):
                 category, question = plan[index]
+                if variant:
+                    check_health(client(base_url,'GET','/health',min(timeout,15)),api_mode,model,cloud_config_sha256)
                 before = read_csv(history, history_header)
                 state['pending'] = index
                 if cloud_test and recovery is None:
@@ -511,7 +546,8 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
                     if cloud_test and recovery is not None:
                         response, recovery = recovery, None
                     elif cloud_test:
-                        response, retries = groq_submit(client,base_url,timeout,question,history,before,state,state_path,sleep,provider,model)
+                        response, retries = groq_submit(client,base_url,timeout,question,history,before,state,state_path,sleep,
+                                                       provider,model,api_mode,cloud_config_sha256)
                     else:
                         response = client(base_url, 'POST', '/chat', timeout, {'question': question})
                     if response.get('success') is not True or response.get('error'):
@@ -612,6 +648,9 @@ def main():
     mode.add_argument('--3b-only', dest='three_b_only', action='store_true', help='要求 3B Only API，使用獨立結果及續跑檔')
     mode.add_argument('--groq', action='store_true', help='固定 groq / openai/gpt-oss-20b，自動續跑獨立結果')
     mode.add_argument('--nvidia', action='store_true', help='NVIDIA Cloud，模型綁定所選 API 設定檔，獨立結果')
+    for variant in NVIDIA_EXPERIMENTS:
+        mode.add_argument('--nvidia-'+variant, dest='nvidia_variant', action='store_const', const=variant,
+                          help='NVIDIA %s，獨立 CSV/state，綁定模型與完整設定' % variant)
     parser.add_argument('--nvidia-config', type=Path, help='NVIDIA API 使用的 JSON；預設優先選 .local.json，否則範本')
     parser.add_argument('--interval', type=float, default=None,
                         help='Cloud 題間秒數：Groq 預設10，NVIDIA 預設20；可自行指定，本機版本不使用')
@@ -627,15 +666,17 @@ def main():
         parser.error('timeout 必須為正數；retry-uncertain 必須搭配 resume')
     if args.interval is not None and (not math.isfinite(args.interval) or args.interval < 0):
         parser.error('interval 必須是有限且非負的秒數')
-    if args.nvidia_config is not None and not args.nvidia:
-        parser.error('--nvidia-config 必須搭配 --nvidia')
+    if args.nvidia_config is not None and not (args.nvidia or args.nvidia_variant):
+        parser.error('--nvidia-config 必須搭配 --nvidia 或模型專用旗標')
     try:
-        api_mode, output, history = run_paths(args.sd_only, args.three_b_only,args.groq,args.nvidia)
+        api_mode, output, history = run_paths(args.sd_only, args.three_b_only,args.groq,args.nvidia,args.nvidia_variant)
+        settings = nvidia_settings(args.nvidia_config,args.nvidia_variant) if args.nvidia or args.nvidia_variant else None
         run(questions(ROOT/'tests/questions', args.category), output,
             args.history_file if args.history_file is not None else history,
             args.base_url, args.timeout, args.resume, args.restart, args.retry_uncertain,
             references=expectations(ROOT/'tests/questions', args.category), api_mode=api_mode,interval=args.interval,
-            cloud_model=nvidia_model(args.nvidia_config) if args.nvidia else None)
+            cloud_model=settings['cloud']['model'] if settings else None,
+            cloud_config_sha256=fingerprint(settings) if args.nvidia_variant else None)
     except (Exception, KeyboardInterrupt) as exc:
         parser.exit(1, '測試停止: %s\n' % exc)
 
