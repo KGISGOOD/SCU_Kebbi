@@ -216,7 +216,7 @@ class VariantRunnerTests(unittest.TestCase):
             self.assertEqual(len(rows),200)
             self.assertEqual([r[:2] for r in rows],[list(p) for p in self.plan])
             self.assertEqual(self.api.posts,[q for _,q in self.plan])
-            self.assertEqual(self.sleeps,[20]*199)
+            self.assertEqual(self.sleeps,[])  # No normal inter-question wait for these profiles.
             self.assertTrue(all(len(r)==21 and r[9]=='' for r in rows))
             self.assertEqual(rows[0][13:15],['nvidia',self.model])
             self.assertEqual(self.state()['cloud_config_sha256'],self.sha256)
@@ -253,6 +253,78 @@ class VariantRunnerTests(unittest.TestCase):
             self.assertEqual(len(self.rows()),len(self.plan))
             self.assertEqual(len(self.api.posts),posts+len(self.plan)-1)
             self.assertEqual(self.rows()[0][13:15],['nvidia',self.model])
+            self.assertEqual(self.sleeps,[5])
+
+    def test_explicit_interval_is_preserved_for_each_variant(self):
+        for variant in cloud.NVIDIA_EXPERIMENTS:
+            self.select(variant);self.run_plan(interval=3.5)
+            self.assertEqual(self.sleeps,[3.5]*(len(self.plan)-1))
+
+    def test_variant_429_reset_and_transient_retries_use_safe_waits(self):
+        self.plan=self.plan[:1]
+        for variant in cloud.NVIDIA_EXPERIMENTS:
+            self.select(variant)
+            self.api.actions=[runner_fixture.failure(429,retry_after_seconds=2),
+                              runner_fixture.failure(429,retry_after_seconds=12,token_reset_seconds=20),
+                              runner_fixture.failure(502),runner_fixture.failure(503)]
+            self.run_plan()
+            self.assertEqual(self.sleeps,[5,20,5,5])
+            self.assertEqual(len(self.api.posts),5)
+            self.assertEqual(self.rows()[0][-1],'4')
+
+    def test_429_headers_dates_missing_and_invalid_hints(self):
+        from datetime import datetime, timezone
+        from email.utils import format_datetime
+        error=runner_fixture.failure(429)
+        self.assertEqual(runner.nvidia_variant_retry_delay(error),5)
+        error.retry_after='17'
+        self.assertEqual(runner.nvidia_variant_retry_delay(error),17)
+        error.retry_after=format_datetime(datetime.fromtimestamp(1060,timezone.utc),usegmt=True)
+        with patch.object(runner.time,'time',return_value=1000):
+            self.assertEqual(runner.nvidia_variant_retry_delay(error),60)
+        error.retry_after='invalid'
+        error.body['cloud_error'].update(retry_after_seconds=float('nan'),token_reset_seconds=-1,
+                                         request_reset_seconds=25)
+        self.assertEqual(runner.nvidia_variant_retry_delay(error),25)
+
+    def test_fatal_empty_answers_and_retry_limits_preserve_success_prefix(self):
+        for variant in cloud.NVIDIA_EXPERIMENTS:
+            self.select(variant)
+            self.api.actions=[None,runner_fixture.failure(400)]
+            with self.assertRaises(runner.GroqHTTPError):self.run_plan()
+            prefix=self.rows()
+            self.assertEqual(len(prefix),1)
+            for status in (401,403,404):
+                self.api.actions=[runner_fixture.failure(status)]
+                before=len(self.api.posts)
+                with self.assertRaises(runner.GroqHTTPError):self.run_plan()
+                self.assertEqual(len(self.api.posts),before+1)
+                self.assertEqual(self.rows(),prefix)
+            self.api.actions=[runner.GroqHTTPError(502,dict(error='cloud_empty_answer',
+                              cloud_error=dict(http_status=200,provider_code='cloud_empty_answer')))]
+            with self.assertRaises(runner.GroqHTTPError):self.run_plan()
+            self.assertEqual(self.rows(),prefix)
+            self.assertEqual(self.sleeps,[])
+            self.api.actions=[runner_fixture.failure(429) for _ in range(4)]
+            before=len(self.api.posts)
+            with self.assertRaises(runner.GroqHTTPError):self.run_plan()
+            self.assertEqual(len(self.api.posts),before+4)
+            self.assertEqual(self.sleeps,[5,5,5])
+            self.api.actions=[runner_fixture.failure(503) for _ in range(3)]
+            with self.assertRaises(runner.GroqHTTPError):self.run_plan()
+            self.assertEqual(self.sleeps,[5]*5)
+            self.run_plan()
+            self.assertEqual(self.rows()[:1],prefix)
+            self.assertEqual(len(self.rows()),len(self.plan))
+
+    def test_safe_connection_failure_retries_after_five_seconds(self):
+        self.plan=self.plan[:1]
+        for variant in cloud.NVIDIA_EXPERIMENTS:
+            self.select(variant)
+            self.api.actions=[ConnectionRefusedError(),ConnectionRefusedError()]
+            self.run_plan()
+            self.assertEqual(self.sleeps,[5,5])
+            self.assertEqual(len(self.api.posts),3)
 
     def test_unknown_timeout_requires_explicit_confirmation_and_preserves_prefix(self):
         self.select('glm');self.api.actions=[None,TimeoutError()]

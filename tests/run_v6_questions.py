@@ -299,9 +299,26 @@ def groq_retry_delay(error, retries):
     return max(hints) if hints else 10 * 2 ** (retries-1)
 
 
+def nvidia_variant_retry_delay(error):
+    """Five-second minimum; never retry before an explicit rate-limit reset."""
+    info = error.body.get('cloud_error') or {}
+    hints = [info.get(name) for name in
+             ('retry_after_seconds', 'token_reset_seconds', 'request_reset_seconds')]
+    if error.retry_after is not None:
+        try:
+            hints.append(float(error.retry_after))
+        except (TypeError, ValueError):
+            try:
+                hints.append(parsedate_to_datetime(error.retry_after).timestamp() - time.time())
+            except (TypeError, ValueError, OverflowError):
+                pass
+    return max([5] + [v for v in hints if type(v) in (int, float) and math.isfinite(v) and v >= 0])
+
+
 def groq_submit(client, base_url, timeout, question, history, before, state, state_path, sleep,
                 provider='groq', model=GROQ_MODEL, api_mode=None, config_sha256=None):
     retries, rate_retries, transient_retries = 0, 0, 0
+    fast_nvidia = api_mode in NVIDIA_APIS - {NVIDIA_API}
     failure_key, last_error_key = provider+'_failure', provider+'_last_error'
     while True:
         try:
@@ -347,7 +364,8 @@ def groq_submit(client, base_url, timeout, question, history, before, state, sta
                     if transient_retries >= 2:raise
                     transient_retries += 1
                 retries += 1
-                delay = groq_retry_delay(error, rate_retries if status==429 else transient_retries)
+                delay = (nvidia_variant_retry_delay(error) if status == 429 else 5) if fast_nvidia else groq_retry_delay(
+                    error, rate_retries if status==429 else transient_retries)
             else:
                 # A refused connection/DNS failure proves the POST was not sent.
                 # Read timeouts/resets may already have generated and must not be blindly replayed.
@@ -358,7 +376,7 @@ def groq_submit(client, base_url, timeout, question, history, before, state, sta
                 write_state(state_path, state)
                 if not safe or transient_retries >= 2:raise
                 transient_retries += 1; retries += 1
-                delay = 10 * 2 ** (transient_retries-1)
+                delay = 5 if fast_nvidia else 10 * 2 ** (transient_retries-1)
             print('API 限制／暫時失敗：等待 %.4f 秒，重試第 %d 次。' % (delay,retries),flush=True)
             state[failure_key]['retry_count'] = retries
             write_state(state_path,state)
@@ -409,7 +427,7 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
     variant = api_mode[len('nvidia_'):] if api_mode in NVIDIA_APIS - {NVIDIA_API} else None
     cloud_test = api_mode == GROQ_API or api_mode in NVIDIA_APIS
     if interval is None:
-        interval = 20 if api_mode in NVIDIA_APIS else 10
+        interval = 0 if variant else 20 if api_mode in NVIDIA_APIS else 10
     provider = 'nvidia' if api_mode in NVIDIA_APIS else 'groq' if api_mode == GROQ_API else None
     model = GROQ_MODEL if api_mode == GROQ_API else (cloud_model or nvidia_model(variant=variant)) if api_mode in NVIDIA_APIS else None
     label = 'Groq' if provider == 'groq' else 'NVIDIA' + (' '+variant if variant else '')
@@ -623,7 +641,7 @@ def run(plan, output, history, base_url, timeout=180, resume=False, restart=Fals
                               (response.get('faq_rejection_reason') or 'not_exposed_by_api',
                                response.get('faq_top1_score'), response.get('faq_top2_score'),
                                response.get('faq_score_margin')), flush=True)
-                    if cloud_test and index+1 < len(plan):
+                    if cloud_test and index+1 < len(plan) and (interval > 0 or not variant):
                         sleep(interval)
                 except BaseException as exc:
                     if cloud_test:
@@ -653,7 +671,7 @@ def main():
                           help='NVIDIA %s，獨立 CSV/state，綁定模型與完整設定' % variant)
     parser.add_argument('--nvidia-config', type=Path, help='NVIDIA API 使用的 JSON；預設優先選 .local.json，否則範本')
     parser.add_argument('--interval', type=float, default=None,
-                        help='Cloud 題間秒數：Groq 預設10，NVIDIA 預設20；可自行指定，本機版本不使用')
+                        help='Cloud 題間秒數：Bolt/GLM/Mistral 預設0，Groq 預設10，Lightning 預設20；可自行指定')
     parser.add_argument('--history-file', type=Path, default=None,
                         help='API 實際歷史 CSV；遠端 API 必須提供可讀取的共用路徑')
     parser.add_argument('--timeout', type=float, default=180)
