@@ -1,0 +1,12 @@
+{
+  "name": "Lightning Final Integrated",
+  "csv": "07_lightning_final_integrated.csv",
+  "models": {
+    "lightning": {
+      "server": "07_lightning_final_integrated",
+      "provider": "nvidia",
+      "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+      "decoding": "Cloud"
+    }
+  }
+}

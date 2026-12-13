@@ -7,12 +7,6 @@
       "provider": "nvidia",
       "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
       "decoding": "Cloud"
-    },
-    "bolt": {
-      "server": "04_bolt_rag_baseline",
-      "provider": "nvidia",
-      "model": "nvidia/nemotron-3.5-bolt-e4b",
-      "decoding": "Cloud"
     }
   }
 }

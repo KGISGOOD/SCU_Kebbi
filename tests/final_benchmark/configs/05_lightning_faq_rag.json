@@ -1,0 +1,12 @@
+{
+  "name": "Lightning + FAQ",
+  "csv": "05_lightning_faq_rag.csv",
+  "models": {
+    "lightning": {
+      "server": "05_lightning_faq_rag",
+      "provider": "nvidia",
+      "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+      "decoding": "Cloud"
+    }
+  }
+}

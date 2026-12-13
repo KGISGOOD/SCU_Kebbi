@@ -1,0 +1,12 @@
+{
+  "name": "Lightning + Semantic Cache",
+  "csv": "06_lightning_cache_rag.csv",
+  "models": {
+    "lightning": {
+      "server": "06_lightning_cache_rag",
+      "provider": "nvidia",
+      "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+      "decoding": "Cloud"
+    }
+  }
+}

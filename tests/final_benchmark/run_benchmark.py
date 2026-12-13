@@ -3,6 +3,7 @@ import argparse
 import csv
 from datetime import datetime, timezone
 import hashlib
+from itertools import product
 import math
 import os
 from pathlib import Path
@@ -14,14 +15,19 @@ import time
 import urllib.error
 import uuid
 
-from benchmark_configs import EXPERIMENTS, ROOT, experiment, read_json
+from benchmark_configs import EXPERIMENTS, LIGHTNING_EXPERIMENTS, LIGHTNING_VERSION, ROOT, experiment, read_json
 
 sys.path.insert(0, str(ROOT / 'tests'))
 from run_v6_questions import (GroqHTTPError, exclusive, groq_http_json, nvidia_variant_retry_delay,
-                              expectations, write_state)
+                              expectations, read_csv, write_state)
 from experiments.shared.identity import fingerprint
 
 OUTPUT = ROOT / 'tests/results/final_benchmark'
+RUNNER_FILES = ('tests/final_benchmark/run_benchmark.py', 'tests/final_benchmark/benchmark_configs.py',
+                'tests/run_v6_questions.py')
+# Reviewed pre-migration runner. Its formal Lightning submission and measurements match.
+LEGACY_LIGHTNING_COMMIT = 'a871643322cb2ab60863d75cd9fd1497a23e2d13'
+LIGHTNING_03_CSV = '03_cloud_models_comparison.csv'
 FIELDS = (
     'experiment', 'experiment_name', 'question_number', 'category', 'question', 'answer',
     'answer_source', 'provider', 'model_id', 'faq_enabled', 'cache_enabled', 'decoding',
@@ -110,25 +116,57 @@ def validate_rows(state, plan):
         raise ValueError('續跑紀錄與題庫、模型或 run ID 不一致。')
 
 
-def reuse_bolt(args, alias, identity, state, plan):
-    if alias != 'bolt' or args.experiment not in ('03', '04') or not args.reuse_bolt:
-        return False
-    other = '04' if args.experiment == '03' else '03'
-    source_path = journal_path(OUTPUT, other, 'bolt')
-    if not source_path.exists():
-        raise ValueError('另一組沒有可共用的 Bolt 紀錄。')
-    source = read_json(source_path)
-    validate_rows(source, plan)
-    if (source['identity'] != identity or len(source['rows']) != len(plan)
-            or source['pending'] or source['failure'] is not None):
-        raise ValueError('Bolt 紀錄未完成，或設定、資源、題庫及執行條件不一致。')
-    state['rows'] = [
-        dict(row, experiment=args.experiment, experiment_name=args.manifest['name'],
-             run_id=state['run_id'], source_experiment=row['source_experiment'] or other,
-             source_run_id=row['source_run_id'] or source['run_id'])
-        for row in source['rows']
-    ]
-    return True
+def reviewed_legacy_runner(digest):
+    # A Windows checkout may have CRLF even though Git stores LF.
+    choices = {}
+    for name in RUNNER_FILES:
+        blob = subprocess.check_output(
+            ['git', 'show', f'{LEGACY_LIGHTNING_COMMIT}:{name}'], cwd=ROOT, stderr=subprocess.DEVNULL)
+        lf = blob.replace(b'\r\n', b'\n')
+        choices[Path(name).name] = {hashlib.sha256(value).hexdigest() for value in
+                                   (blob, lf, lf.replace(b'\n', b'\r\n'))}
+    return any(fingerprint(dict(zip(choices, hashes))) == digest for hashes in product(*choices.values()))
+
+
+def reuse_lightning(identity, state, plan, manifest):
+    model = identity['model']
+    candidate = OUTPUT / LIGHTNING_VERSION
+    if not (candidate / LIGHTNING_03_CSV).exists() and not journal_path(candidate, '03', 'lightning').exists():
+        candidate = OUTPUT
+    try:
+        source = read_json(journal_path(candidate, '03', 'lightning'))
+        validate_rows(source, plan)
+        original = source['identity']
+        expected = identity
+        if candidate == OUTPUT and original['git_commit'] == LEGACY_LIGHTNING_COMMIT:
+            if reviewed_legacy_runner(original['runner_sha256']):
+                expected = dict(identity, git_commit=LEGACY_LIGHTNING_COMMIT, runner_sha256=original['runner_sha256'])
+        rows = source['rows']
+        if (not identity['git_commit'] or original != expected
+                or len(plan) != 200 or len(rows) != 200
+                or source['pending'] is not False or source['failure'] is not None
+                or any(row['experiment'] != '03' or row['provider'] != 'nvidia'
+                       or row['decoding'] != 'Cloud' or row['prompt_version'] != identity['prompt_version']
+                       or row['git_commit'] != original['git_commit']
+                       or row['faq_enabled'] is not False or row['cache_enabled'] is not False
+                       or row['answer_source'] != 'rag' or not row['request_id']
+                       or not re.fullmatch(r'[0-9a-f]{32}', str(row['server_session']))
+                       or row['source_experiment'] is not None or row['source_run_id'] is not None
+                       for row in rows)
+                or len({row['request_id'] for row in rows}) != 200):
+            raise ValueError('03 State 的版本、設定或完整性不符')
+        csv_rows = read_csv(candidate / LIGHTNING_03_CSV, list(FIELDS))
+        lightning_rows = [row for row in csv_rows if row[FIELDS.index('model_id')] == model]
+        recorded = [['' if row.get(field) is None else str(row[field]) for field in FIELDS] for row in rows]
+        if lightning_rows != recorded:
+            raise ValueError('03 CSV 的 Lightning 紀錄與 State 不一致')
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.CalledProcessError) as error:
+        raise ValueError(f'無法重用 03 Lightning（{error}）。請移除 --reuse-lightning 重新執行第 04 組正式 200 題。') from None
+
+    # Keep the original measurement's code version and provenance in the exported rows.
+    state['rows'] = [dict(row, experiment='04', experiment_name=manifest['name'],
+                          run_id=state['run_id'], source_experiment='03', source_run_id=source['run_id'])
+                     for row in rows]
 
 
 def row_base(args, state, item, number, retries):
@@ -244,8 +282,8 @@ def submit(args, plan, state, save):
 
 def run(args):
     args.manifest, alias, model, config = experiment(args.experiment, args.model, args.server_config)
-    if args.reuse_bolt and (alias != 'bolt' or args.experiment not in ('03', '04') or args.resume or args.smoke_only):
-        raise ValueError('--reuse-bolt 僅適用於新的 03 Bolt 或 04 紀錄。')
+    if args.reuse_lightning and (args.experiment != '04' or args.resume or args.smoke_only):
+        raise ValueError('--reuse-lightning 僅適用於新的 04 正式紀錄。')
     plan = expectations(ROOT / 'tests/questions')
     suite_sha256 = fingerprint(plan)
     if args.smoke_only:
@@ -255,10 +293,11 @@ def run(args):
                     prompt_version=config['prompt_version'])
     live = health(args, expected)
     directory = OUTPUT / 'smoke' / live['session'] if args.smoke_only else OUTPUT
+    if args.experiment in LIGHTNING_EXPERIMENTS:
+        directory /= LIGHTNING_VERSION
     implementation = {
         path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in (Path(__file__), Path(__file__).with_name('benchmark_configs.py'),
-                     ROOT / 'tests/run_v6_questions.py')
+        for path in (ROOT / name for name in RUNNER_FILES)
     }
     identity = dict(expected, schema=1, prompt_sha256=live['prompt_sha256'],
                     resource_sha256=live['resource_sha256'], suite_sha256=suite_sha256,
@@ -266,7 +305,9 @@ def run(args):
                     git_commit=git_commit(), runner_sha256=fingerprint(implementation),
                     interval=args.interval, timeout=args.timeout)
     for number in EXPERIMENTS:
-        for recorded in journals(directory, number):
+        group_directory = directory if args.smoke_only else (
+            OUTPUT / LIGHTNING_VERSION if number in LIGHTNING_EXPERIMENTS else OUTPUT)
+        for recorded in journals(group_directory, number):
             other = recorded['identity']
             keys = ['rag_sha256', 'suite_sha256', 'prompt_sha256']
             if (other['provider'], other['model']) == (identity['provider'], identity['model']):
@@ -305,9 +346,10 @@ def run(args):
                              else '所選模型沒有續跑紀錄。')
         state = dict(identity=identity, run_id=uuid.uuid4().hex, session=live['session'],
                      session_offset=0, rows=[], failures=[], failure=None, pending=False)
-        if reuse_bolt(args, alias, identity, state, plan):
+        if args.reuse_lightning:
+            reuse_lightning(identity, state, plan, args.manifest)
             save()
-            print(f'已共用完整 Bolt 結果：{output}')
+            print(f'已匯入 03 的完整 Lightning 結果：{output}')
             return
         if identity['cache_enabled'] and live.get('cache_size') != 0:
             raise ValueError('新實驗需要空白 RAM Cache，請使用剛啟動的 Server。')
@@ -321,20 +363,20 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--experiment', required=True, choices=EXPERIMENTS)
-    parser.add_argument('--model', choices=('lightning', 'bolt'))
+    parser.add_argument('--model', choices=('lightning',))
     parser.add_argument('--server-config', type=Path)
     parser.add_argument('--base-url', default='http://127.0.0.1:8000')
     parser.add_argument('--timeout', type=float, default=180)
     parser.add_argument('--interval', type=float, default=0)
     parser.add_argument('--resume', action='store_true')
-    parser.add_argument('--reuse-bolt', action='store_true')
+    parser.add_argument('--reuse-lightning', action='store_true', help='驗證並匯入 03 的正式 Lightning 200 題')
     parser.add_argument('--smoke-only', action='store_true', help='只執行題庫前兩題，使用獨立的 Smoke Server session')
     args = parser.parse_args()
     if (not math.isfinite(args.timeout) or args.timeout <= 0
             or not math.isfinite(args.interval) or args.interval < 0):
         parser.error('--timeout 須為正數，--interval 須為非負數。')
-    if args.smoke_only and args.reuse_bolt:
-        parser.error('--smoke-only 不可搭配 --reuse-bolt。')
+    if args.reuse_lightning and (args.experiment != '04' or args.resume or args.smoke_only):
+        parser.error('--reuse-lightning 僅適用於新的 04 正式紀錄。')
     lock_directory = OUTPUT / 'smoke' if args.smoke_only else OUTPUT
     try:
         lock_directory.mkdir(parents=True, exist_ok=True)

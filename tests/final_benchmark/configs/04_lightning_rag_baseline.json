@@ -1,0 +1,12 @@
+{
+  "name": "Lightning RAG Baseline",
+  "csv": "04_lightning_rag_baseline.csv",
+  "models": {
+    "lightning": {
+      "server": "03_cloud_lightning",
+      "provider": "nvidia",
+      "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+      "decoding": "Cloud"
+    }
+  }
+}
