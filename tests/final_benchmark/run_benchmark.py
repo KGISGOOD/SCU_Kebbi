@@ -48,17 +48,17 @@ def git_commit():
         return None
 
 
-def journal_path(number, alias):
-    return OUTPUT / f'{number}.{alias}.state.json'
+def journal_path(directory, number, alias):
+    return directory / f'{number}.{alias}.state.json'
 
 
-def journals(number):
-    return [read_json(path) for path in sorted(OUTPUT.glob(f'{number}.*.state.json'))]
+def journals(directory, number):
+    return [read_json(path) for path in sorted(directory.glob(f'{number}.*.state.json'))]
 
 
 def publish(number, path):
     rows = []
-    for state in journals(number):
+    for state in journals(path.parent, number):
         rows.extend(state['rows'])
         if state['failure'] is not None:
             rows.append(state['failure'])
@@ -84,11 +84,15 @@ def health(args, expected):
     if (value.get('models_ready') is not True or value.get('accepting_requests') is not True
             or value.get('loaded_prompt_version') != expected['prompt_version']
             or any(metadata.get(key) != required for key, required in expected.items() if key != 'prompt_version')
-            or not metadata.get('session') or not metadata.get('resource_sha256')
+            or not re.fullmatch(r'[0-9a-f]{32}', str(metadata.get('session')))
+            or not metadata.get('resource_sha256')
             or any(not metadata.get(key) for key in ('prompt_sha256', 'rag_sha256', 'comparison_sha256'))
             or type(metadata.get('completed')) is not int
             or (expected['provider'] == 'nvidia' and value.get('api_key_configured') is not True)):
         raise ValueError('API 未就緒，或模型、Prompt、設定與所選實驗不符。')
+    scope = 'smoke' if args.smoke_only else 'formal'
+    if metadata.get('scope') != scope:
+        raise ValueError('Server session 用途不符。請重啟 Server，並依測試用途選用 --benchmark-smoke。')
     return metadata
 
 
@@ -110,7 +114,7 @@ def reuse_bolt(args, alias, identity, state, plan):
     if alias != 'bolt' or args.experiment not in ('03', '04') or not args.reuse_bolt:
         return False
     other = '04' if args.experiment == '03' else '03'
-    source_path = journal_path(other, 'bolt')
+    source_path = journal_path(OUTPUT, other, 'bolt')
     if not source_path.exists():
         raise ValueError('另一組沒有可共用的 Bolt 紀錄。')
     source = read_json(source_path)
@@ -216,7 +220,8 @@ def submit(args, plan, state, save):
             try:
                 response = groq_http_json(
                     args.base_url, 'POST', '/chat', args.timeout, {'question': row['question']},
-                    headers={'X-Benchmark-Session': state['session'], 'X-Benchmark-Sequence': str(sequence)})
+                    headers={'X-Benchmark-Session': state['session'], 'X-Benchmark-Sequence': str(sequence),
+                             'X-Benchmark-Scope': 'smoke' if args.smoke_only else 'formal'})
                 completed_row = success_row(row, response, state['session'], sequence)
             except (GroqHTTPError, urllib.error.URLError, OSError, ValueError) as error:
                 failure, confirmed, retry, delay = failure_row(row, error)
@@ -239,37 +244,42 @@ def submit(args, plan, state, save):
 
 def run(args):
     args.manifest, alias, model, config = experiment(args.experiment, args.model, args.server_config)
-    if args.reuse_bolt and (alias != 'bolt' or args.experiment not in ('03', '04') or args.resume):
+    if args.reuse_bolt and (alias != 'bolt' or args.experiment not in ('03', '04') or args.resume or args.smoke_only):
         raise ValueError('--reuse-bolt 僅適用於新的 03 Bolt 或 04 紀錄。')
     plan = expectations(ROOT / 'tests/questions')
+    suite_sha256 = fingerprint(plan)
+    if args.smoke_only:
+        plan = plan[:2]
     expected = dict(config['benchmark'], provider=model['provider'], model=model['model'],
                     decoding=model['decoding'], config_sha256=fingerprint(config),
                     prompt_version=config['prompt_version'])
     live = health(args, expected)
+    directory = OUTPUT / 'smoke' / live['session'] if args.smoke_only else OUTPUT
     implementation = {
         path.name: hashlib.sha256(path.read_bytes()).hexdigest()
         for path in (Path(__file__), Path(__file__).with_name('benchmark_configs.py'),
                      ROOT / 'tests/run_v6_questions.py')
     }
     identity = dict(expected, schema=1, prompt_sha256=live['prompt_sha256'],
-                    resource_sha256=live['resource_sha256'], suite_sha256=fingerprint(plan),
+                    resource_sha256=live['resource_sha256'], suite_sha256=suite_sha256,
                     rag_sha256=live['rag_sha256'], comparison_sha256=live['comparison_sha256'],
                     git_commit=git_commit(), runner_sha256=fingerprint(implementation),
                     interval=args.interval, timeout=args.timeout)
     for number in EXPERIMENTS:
-        for recorded in journals(number):
+        for recorded in journals(directory, number):
             other = recorded['identity']
             keys = ['rag_sha256', 'suite_sha256', 'prompt_sha256']
             if (other['provider'], other['model']) == (identity['provider'], identity['model']):
                 keys.append('comparison_sha256')
             if any(other[key] != identity[key] for key in keys):
                 raise ValueError('與既有 Final Benchmark 的共用 RAG、題庫、Prompt 或同模型設定不一致。')
-    state_file = journal_path(args.experiment, alias)
-    output = OUTPUT / args.manifest['csv']
-    if output.exists() and not journals(args.experiment):
+    state_file = journal_path(directory, args.experiment, alias)
+    output = directory / args.manifest['csv']
+    if output.exists() and not journals(directory, args.experiment):
         raise ValueError('輸出已有 CSV 但缺續跑紀錄，停止以保護既有結果。')
 
     def save():
+        directory.mkdir(parents=True, exist_ok=True)
         write_state(state_file, state)
         publish(args.experiment, output)
 
@@ -291,7 +301,8 @@ def run(args):
             state.update(session=live['session'], session_offset=len(state['rows']))
     else:
         if args.resume:
-            raise ValueError('所選模型沒有續跑紀錄。')
+            raise ValueError('所選模型在此 Smoke Server session 沒有續跑紀錄。' if args.smoke_only
+                             else '所選模型沒有續跑紀錄。')
         state = dict(identity=identity, run_id=uuid.uuid4().hex, session=live['session'],
                      session_offset=0, rows=[], failures=[], failure=None, pending=False)
         if reuse_bolt(args, alias, identity, state, plan):
@@ -303,6 +314,8 @@ def run(args):
     if live['completed'] != len(state['rows']) - state['session_offset']:
         raise ValueError('Server 完成題數與續跑紀錄不一致。')
     submit(args, plan, state, save)
+    if args.smoke_only:
+        print(f'Smoke Test 已完成：{output}')
 
 
 def main():
@@ -315,13 +328,17 @@ def main():
     parser.add_argument('--interval', type=float, default=0)
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--reuse-bolt', action='store_true')
+    parser.add_argument('--smoke-only', action='store_true', help='只執行題庫前兩題，使用獨立的 Smoke Server session')
     args = parser.parse_args()
     if (not math.isfinite(args.timeout) or args.timeout <= 0
             or not math.isfinite(args.interval) or args.interval < 0):
         parser.error('--timeout 須為正數，--interval 須為非負數。')
-    OUTPUT.mkdir(parents=True, exist_ok=True)
+    if args.smoke_only and args.reuse_bolt:
+        parser.error('--smoke-only 不可搭配 --reuse-bolt。')
+    lock_directory = OUTPUT / 'smoke' if args.smoke_only else OUTPUT
     try:
-        with exclusive(OUTPUT / 'benchmark.lock'):
+        lock_directory.mkdir(parents=True, exist_ok=True)
+        with exclusive(lock_directory / 'benchmark.lock'):
             run(args)
     except (GroqHTTPError, OSError, RuntimeError, ValueError) as error:
         parser.exit(1, f'{error}\n')

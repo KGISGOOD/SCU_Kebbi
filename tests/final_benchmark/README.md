@@ -53,6 +53,24 @@ python -X utf8 $runner --experiment 07
 
 測試器預設連 `http://127.0.0.1:8000`、HTTP timeout 180 秒、題間間隔 0 秒。可調整 `--base-url`、`--timeout`、`--interval`。測試器透過 `/health` 核對模型、解碼方式、功能開關、設定及資源身分，並透過同一 Server 的 `/chat` 逐題提交。Benchmark 設定啟動的 Server 使用 session／請求序號保護，正式 V6 互動客戶端應連回原正式設定的 Server。
 
+### 正式測試前執行 Smoke Test
+
+先用所選組別的 Server JSON 加上 `--benchmark-smoke` 啟動。以 07 為例，在 Server 視窗執行：
+
+```powershell
+python -m baseline_api.server --config experiments/configs/final_benchmark/07_bolt_final_integrated.json --benchmark-smoke
+```
+
+等 Server 就緒後，在另一個 PowerShell 視窗執行：
+
+```powershell
+python -X utf8 tests/final_benchmark/run_benchmark.py --experiment 07 --smoke-only
+```
+
+其他組別沿用上表對應的 Server JSON 和測試參數。第 03 組仍須指定 `--model lightning` 或 `--model bolt`，每個模型各用自己的 Smoke Server session。Smoke Test 依原始順序送出第 1、2 題，使用相同的 HTTP 與設定驗證流程。CSV 與 State 儲存在 `tests/results/final_benchmark/smoke/<server-session>/`。中斷後可在同一 Smoke Server 上，用原指令加 `--resume` 接續；結果不明的請求仍會阻止續跑。想重新跑兩題時，請重啟 Smoke Server，以取得新的 session 及輸出目錄。
+
+**Smoke Test 後必須結束 Smoke Server，並移除 `--benchmark-smoke` 後重新啟動 Server，再執行正式 200 題。** Server 會拒絕用途不符的請求。正式測試會從新 session 與空 Cache 開始；Smoke 紀錄與正式結果各自保存。
+
 ### 第 03 組和第 04 組共用 Bolt
 
 兩組的 Bolt 使用同一份 Server JSON，相同的 Bolt ID、生成設定、RAG、Prompt、200 題及功能開關。可先實測其中一組，再趁同一 Server 就緒時執行另一組的匯入命令。每次只選來源已有完整 200 筆的方向：

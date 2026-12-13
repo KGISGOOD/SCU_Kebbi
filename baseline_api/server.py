@@ -222,9 +222,12 @@ def failure(status, error, request_id, retry=False):
                         headers={"Retry-After": "2"} if retry else None)
 
 
-def create_app(config_path, run_dir=None):
+def create_app(config_path, run_dir=None, *, benchmark_smoke=False):
     config = load_settings(config_path)
     benchmark_options = config.get('benchmark')
+    if benchmark_smoke and (benchmark_options is None or run_dir is not None):
+        raise ValueError('--benchmark-smoke requires a Benchmark config and cannot be used with --run-dir')
+    benchmark_scope = 'smoke' if benchmark_smoke else 'formal'
     if benchmark_options is not None:
         from experiments.baselines.rag_baseline.prompts import SENIOR_SYSTEM_PROMPT, SENIOR_USER_TEMPLATE
         from experiments.shared.identity import fingerprint
@@ -395,6 +398,7 @@ def create_app(config_path, run_dir=None):
                                              {'groq': 'GROQ_API_KEY', 'nvidia': 'NVIDIA_API_KEY'}[config['cloud']['provider']], '').strip())}
                                         if cloud_mode else {}),
                                      **({'benchmark': {**benchmark_identity, 'session': state.benchmark_session,
+                                                       'scope': benchmark_scope,
                                                        'completed': state.benchmark_completed,
                                                        'resource_sha256': state.benchmark_resource_sha256,
                                                        'rag_sha256': state.benchmark_rag_sha256,
@@ -415,10 +419,14 @@ def create_app(config_path, run_dir=None):
             return failure(503, "model_not_ready", request_id, retry=True)
         if state.active is not None:
             return failure(503, "busy", request_id, retry=True)
+        if benchmark_options is not None and request.headers.get('X-Benchmark-Scope', 'formal') != benchmark_scope:
+            return failure(409, 'benchmark_scope_mismatch', request_id)
         if benchmark_options is not None and (
                 request.headers.get('X-Benchmark-Session') != state.benchmark_session
                 or request.headers.get('X-Benchmark-Sequence') != str(state.benchmark_completed + 1)):
             return failure(409, 'benchmark_session_or_sequence_mismatch', request_id)
+        if benchmark_smoke and state.benchmark_completed >= 2:
+            return failure(409, 'benchmark_smoke_complete', request_id)
 
         start = time.perf_counter()
         started_utc = datetime.now(timezone.utc).isoformat()
@@ -563,13 +571,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, help="GPU-local JSON, paths relative to project root")
     parser.add_argument("--run-dir", help="optional NEW child of experiments/results for identity and per-question records")
+    parser.add_argument("--benchmark-smoke", action="store_true", help="dedicate this Benchmark Server session to smoke requests")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     import uvicorn
     # Single process only: multiple workers/reload would duplicate GPU models.
-    uvicorn.run(create_app(args.config, args.run_dir), host=args.host, port=args.port, workers=1, reload=False)
+    uvicorn.run(create_app(args.config, args.run_dir, benchmark_smoke=args.benchmark_smoke),
+                host=args.host, port=args.port, workers=1, reload=False)
 
 
 if __name__ == "__main__":
