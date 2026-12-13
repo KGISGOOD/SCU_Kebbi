@@ -1,0 +1,12 @@
+{
+  "name": "Bolt + Cache",
+  "csv": "06_bolt_cache_rag.csv",
+  "models": {
+    "bolt": {
+      "server": "06_bolt_cache_rag",
+      "provider": "nvidia",
+      "model": "nvidia/nemotron-3.5-bolt-e4b",
+      "decoding": "Cloud"
+    }
+  }
+}

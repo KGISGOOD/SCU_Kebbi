@@ -1,0 +1,12 @@
+{
+  "name": "Local 3B Greedy Baseline",
+  "csv": "01_local_3b_greedy.csv",
+  "models": {
+    "local": {
+      "server": "01_local_3b_greedy",
+      "provider": "local",
+      "model": "meta-llama/Llama-3.2-3B-Instruct",
+      "decoding": "Greedy"
+    }
+  }
+}

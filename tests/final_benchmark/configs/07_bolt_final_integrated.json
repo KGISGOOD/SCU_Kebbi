@@ -1,0 +1,12 @@
+{
+  "name": "Bolt Final Integrated",
+  "csv": "07_bolt_final_integrated.csv",
+  "models": {
+    "bolt": {
+      "server": "07_bolt_final_integrated",
+      "provider": "nvidia",
+      "model": "nvidia/nemotron-3.5-bolt-e4b",
+      "decoding": "Cloud"
+    }
+  }
+}

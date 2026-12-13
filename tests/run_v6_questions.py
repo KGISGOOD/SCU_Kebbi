@@ -209,10 +209,10 @@ def validate_record(row):
         raise ValueError('Output Tokens 必須為非負整數或空白')
 
 
-def http_json(base_url, method, endpoint, timeout, payload=None):
+def http_json(base_url, method, endpoint, timeout, payload=None, *, headers=None):
     data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode('utf-8')
     request = urllib.request.Request(base_url.rstrip('/') + endpoint, data=data,
-                                     headers={'Content-Type': 'application/json; charset=utf-8'}, method=method)
+                                     headers={'Content-Type': 'application/json; charset=utf-8', **(headers or {})}, method=method)
     with urllib.request.urlopen(request, timeout=timeout) as response:
         value = json.load(response)
     if not isinstance(value, dict):
@@ -226,9 +226,11 @@ class GroqHTTPError(RuntimeError):
         super().__init__('本機 API HTTP %s / %s' % (status, body.get('error', 'http_error')))
 
 
-def groq_http_json(base_url, method, endpoint, timeout, payload=None):
+def groq_http_json(base_url, method, endpoint, timeout, payload=None, *, headers=None):
     try:
-        return http_json(base_url, method, endpoint, timeout, payload)
+        if headers is None:
+            return http_json(base_url, method, endpoint, timeout, payload)
+        return http_json(base_url, method, endpoint, timeout, payload, headers=headers)
     except urllib.error.HTTPError as exc:
         status, retry = exc.code, (exc.headers or {}).get('Retry-After')
         try:

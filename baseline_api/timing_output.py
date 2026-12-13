@@ -29,8 +29,10 @@ def executed_stage_timings(detail):
     stages = dict(detail.get('timings') or {})
     cache = detail.get('cache')
     if cache is None:
-        for key in ('cache_lookup_seconds', 'cache_write_seconds', 'rag_llm_seconds'):
+        for key in ('cache_lookup_seconds', 'cache_write_seconds'):
             stages[key] = None
+        if detail['answer_source'] != 'rag':
+            stages['rag_llm_seconds'] = None
     else:
         if detail['answer_source'] != 'rag':
             stages['rag_llm_seconds'] = None

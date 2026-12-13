@@ -19,7 +19,8 @@ import threading
 from typing import Optional
 import uuid
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StrictStr
@@ -192,7 +193,7 @@ def load_settings(config_path):
                 "max_input_tokens", "max_new_tokens", "request_timeout_seconds"}
     cloud_mode = isinstance(config, dict) and 'cloud' in config
     schema = (expected - {'model'} | {'cloud'}) if cloud_mode else expected | {'speculative'}
-    if not isinstance(config, dict) or set(config) != schema | {"prompt_version", "faq", "cache"}:
+    if not isinstance(config, dict) or set(config) - {'benchmark'} != schema | {"prompt_version", "faq", "cache"}:
         raise ValueError("V6 requires the complete integrated_baseline_v1.experimental.speculative.json schema")
     from experiments.baselines.rag_baseline.prompts import PROMPT_VERSION, validate_prompt_version
     validate_prompt_version(config.get("prompt_version", PROMPT_VERSION))
@@ -223,6 +224,17 @@ def failure(status, error, request_id, retry=False):
 
 def create_app(config_path, run_dir=None):
     config = load_settings(config_path)
+    benchmark_options = config.get('benchmark')
+    if benchmark_options is not None:
+        from experiments.baselines.rag_baseline.prompts import SENIOR_SYSTEM_PROMPT, SENIOR_USER_TEMPLATE
+        from experiments.shared.identity import fingerprint
+        benchmark_identity = {
+            **benchmark_options, 'config_sha256': fingerprint(config),
+            'prompt_sha256': fingerprint([SENIOR_SYSTEM_PROMPT, SENIOR_USER_TEMPLATE]),
+            'provider': config.get('cloud', {}).get('provider', 'local'),
+            'model': config.get('cloud', {}).get('model', 'meta-llama/Llama-3.2-3B-Instruct'),
+            'decoding': 'Cloud' if 'cloud' in config else 'SD' if config['speculative']['enabled'] else 'Greedy',
+        }
     from experiments.baselines.rag_baseline.prompts import PROMPT_VERSION
     selected_prompt = config.get("prompt_version", PROMPT_VERSION)
     cloud_mode = 'cloud' in config
@@ -247,7 +259,12 @@ def create_app(config_path, run_dir=None):
         state.status = "loading"
         state.closing = False
         state.records_path = None
-        state.v6_history = V6History(ROOT / 'experiments/results/api_logs' / history_filename,
+        state.benchmark_session = uuid.uuid4().hex if benchmark_options is not None else None
+        state.benchmark_completed = 0
+        state.benchmark_resource_sha256 = None
+        state.benchmark_rag_sha256 = None
+        state.benchmark_comparison_sha256 = None
+        state.v6_history = None if benchmark_options is not None else V6History(ROOT / 'experiments/results/api_logs' / history_filename,
                                     CLOUD_CSV_COLUMNS if cloud_mode else THREE_B_CSV_COLUMNS if api_mode == 'integrated_3b_only' else None)
         if run_dir is not None:
             raw = Path(run_dir).expanduser()
@@ -285,6 +302,32 @@ def create_app(config_path, run_dir=None):
                     try:
                         if a0.identity["prompt_version"] != selected_prompt or a0.pipeline.prompt_version != selected_prompt:
                             raise ValueError("loaded A0 prompt differs from selected API configuration")
+                        if benchmark_options is not None:
+                            import platform
+                            import torch
+                            from experiments.shared.index_validation import validate_loaded_store
+                            from experiments.shared.model_resources import inference_identity
+                            if adapter.faq is None:
+                                bge_identity = inference_identity(a0.paths['bge'], sentence_model=True)
+                                if (bge_identity['content_sha256'] != config['faq']['bge_content_sha256']
+                                        or any(p.dtype != torch.float32 for p in a0.embedder.model.parameters()
+                                               if p.is_floating_point())):
+                                    raise ValueError('Benchmark requires the pinned original FP32 BGE-M3')
+                            validate_loaded_store(a0.pipeline.vector_store, a0.embedder.embedding_dim, None)
+                            resources = a0.source_hashes
+                            state.benchmark_rag_sha256 = fingerprint({
+                                'bge': resources['bge'], 'knowledge_index': resources['knowledge_index'],
+                                'code': a0.identity['code'], 'embedding': a0.identity['embedding'],
+                            })
+                            state.benchmark_comparison_sha256 = fingerprint({
+                                'config': {key: value for key, value in config.items()
+                                           if key not in ('benchmark', 'speculative')},
+                                'target': resources.get('model'),
+                            })
+                            state.benchmark_resource_sha256 = fingerprint({
+                                'adapter': adapter.identity, 'host': platform.node(),
+                                'device': torch.cuda.get_device_name() if config['device'] == 'cuda' else 'cpu',
+                            })
                         if state.records_path is not None:
                             write_new("identity.json", adapter.identity)
                     except Exception:
@@ -351,11 +394,19 @@ def create_app(config_path, run_dir=None):
                                          'api_key_configured': bool(os.environ.get(
                                              {'groq': 'GROQ_API_KEY', 'nvidia': 'NVIDIA_API_KEY'}[config['cloud']['provider']], '').strip())}
                                         if cloud_mode else {}),
+                                     **({'benchmark': {**benchmark_identity, 'session': state.benchmark_session,
+                                                       'completed': state.benchmark_completed,
+                                                       'resource_sha256': state.benchmark_resource_sha256,
+                                                       'rag_sha256': state.benchmark_rag_sha256,
+                                                       'comparison_sha256': state.benchmark_comparison_sha256,
+                                                       'cache_size': (len(state.adapter.cache.cache.entries)
+                                                                      if ready and not busy and state.adapter.cache is not None else None)}}
+                                        if benchmark_options is not None else {}),
                                      "models_ready": ready, "busy": busy,
                                      "accepting_requests": ready and not busy})
 
     @app.post("/chat", response_model=ChatResponse, response_class=TimingJSONResponse)
-    async def chat(body: ChatRequest):
+    async def chat(body: ChatRequest, request: Request):
         request_id = uuid.uuid4().hex
         if not body.question.strip():
             return failure(422, "empty_question", request_id)
@@ -364,9 +415,14 @@ def create_app(config_path, run_dir=None):
             return failure(503, "model_not_ready", request_id, retry=True)
         if state.active is not None:
             return failure(503, "busy", request_id, retry=True)
+        if benchmark_options is not None and (
+                request.headers.get('X-Benchmark-Session') != state.benchmark_session
+                or request.headers.get('X-Benchmark-Sequence') != str(state.benchmark_completed + 1)):
+            return failure(409, 'benchmark_session_or_sequence_mismatch', request_id)
 
         start = time.perf_counter()
         started_utc = datetime.now(timezone.utc).isoformat()
+        sequence = state.benchmark_completed + 1
 
         def record_outcome(answer=None, timings=None, error=None):
             if state.records_path is None:
@@ -397,7 +453,7 @@ def create_app(config_path, run_dir=None):
                     timings = dict(detail)
                     timings.update({k: v for k, v in detail['faq'].items() if k != 'answer_source'})
                     cache = detail['cache']
-                    rag = (cache.get('rag_detail') or {}) if cache is not None else {}
+                    rag = detail.get('rag_detail') or (cache.get('rag_detail') if cache is not None else None) or {}
                     timings.update(cache_hit=cache['cache_hit'] if cache is not None else None,
                                    cache_similarity=cache['similarity'] if cache is not None else None,
                                    cache_hit_type=cache['hit_type'] if cache is not None else None,
@@ -432,6 +488,8 @@ def create_app(config_path, run_dir=None):
         def finished(result):
             try:
                 _, timings = result.result()
+                if benchmark_options is not None:
+                    state.benchmark_completed = sequence
                 LOG.info("request=%s inference_done elapsed=%.4f retrieval=%s generation=%s input_tokens=%s",
                          request_id, time.perf_counter() - start, seconds_text(timings["retrieval_seconds"]),
                          seconds_text(timings["generation_seconds"]), timings["input_tokens"])
@@ -470,6 +528,12 @@ def create_app(config_path, run_dir=None):
         routing.update({key: timings.get(key) for key in ('cache_hit', 'cache_similarity', 'cache_hit_type',
                        'cache_reason', 'cache_saved', 'cache_size', 'answer_verification')})
         routing['answer_source'] = routing['answer_source'] or 'rag'
+        benchmark_result = None
+        stages = executed_stage_timings(timings)
+        if benchmark_options is not None:
+            stages.update(retrieval_seconds=timings['retrieval_seconds'], generation_seconds=timings['generation_seconds'])
+            benchmark_result = {'session': state.benchmark_session, 'sequence': sequence,
+                                'total_seconds': timings['total_seconds']}
         if state.v6_history is not None:
             # Reuse the completed engine measurement; do not time the stages again.
             try:
@@ -482,12 +546,15 @@ def create_app(config_path, run_dir=None):
                          config['cloud']['model'], seconds_text((timings.get('cloud') or {}).get('request_seconds')))
             LOG.info('\n問題: %s\n答案: %s\n回答來源: %s\n各階段耗時（秒）: %s\n總耗時（秒）: %s\nOutput Tokens: %s',
                      row[0], row[1], row[2], dict(zip(state.v6_history.columns[3:10], row[3:10])), row[10], row[11])
-        return ChatResponse(answer=answer, success=True, request_id=request_id,
+        response = ChatResponse(answer=answer, success=True, request_id=request_id,
                             latency_seconds=time.perf_counter() - start, api_mode=api_mode,
                             answer_char_count=len(answer), exceeds_100_characters=len(answer)>100,
                             speculative=timings.get('speculative'),
                             cloud=timings.get('cloud'),
-                            stage_timings=executed_stage_timings(timings), **routing)
+                            stage_timings=stages, **routing)
+        if benchmark_result is not None:
+            return TimingJSONResponse(content={**jsonable_encoder(response), 'benchmark': benchmark_result})
+        return response
 
     return app
 

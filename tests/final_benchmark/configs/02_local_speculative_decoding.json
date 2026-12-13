@@ -1,0 +1,12 @@
+{
+  "name": "Local Speculative Decoding",
+  "csv": "02_local_speculative_decoding.csv",
+  "models": {
+    "local": {
+      "server": "02_local_speculative_decoding",
+      "provider": "local",
+      "model": "meta-llama/Llama-3.2-3B-Instruct",
+      "decoding": "SD"
+    }
+  }
+}

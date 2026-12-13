@@ -1,0 +1,12 @@
+{
+  "name": "Bolt RAG Baseline",
+  "csv": "04_bolt_rag_baseline.csv",
+  "models": {
+    "bolt": {
+      "server": "04_bolt_rag_baseline",
+      "provider": "nvidia",
+      "model": "nvidia/nemotron-3.5-bolt-e4b",
+      "decoding": "Cloud"
+    }
+  }
+}
