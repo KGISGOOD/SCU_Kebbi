@@ -1,5 +1,7 @@
 # SCU_Kebbi Final Benchmark
 
+獨立的 Gemini 比較實驗請見 [Gemini 3.5 Flash-Lite ＋ RAG](#gemini-35-flash-lite--rag)。它使用自己的輸出目錄，沿用同一套 200 題。
+
 七組實驗使用 V6 HTTP Server、固定 200 題順序、原始 FP32 BGE-M3、Type1／Type2 FAISS Dense Top-5 與 `baseline_senior`。第 03 組保留既有 Lightning 結果，Bolt 暫停。第 04～07 組統一使用 Lightning。
 
 | 組別 | 路由 | Server JSON（位於 `experiments/configs/final_benchmark/`） | CSV |
@@ -114,3 +116,64 @@ python -X utf8 tests/final_benchmark/run_benchmark.py --experiment 04 --reuse-li
 各組採用相同 UTF-8 BOM 欄位。題號、分類、完整問題和答案、來源、模型 ID、Provider、FAQ／Cache 開關及解碼方式可用於分組。各階段耗時以秒計，總耗時採用 Server 整合推論計時，生成欄位為本機或雲端生成呼叫的外層計時，雲端另保留 API 往返耗時。未執行的階段、未提供的 tokens 或 finish reason 留空。失敗列記錄 HTTP 狀態、上游狀態、安全錯誤、重試次數，該題成功後 CSV 更新為成功列，先前失敗仍保留於 State。
 
 重現欄位包含 UTC 測試時間、Prompt 版本與雜湊、設定／資源／題庫雜湊、測試端 Git HEAD、run ID、Server session 和 request ID。04 匯入的資料另帶來源組別與原始 run ID，並保留原量測時間、Git HEAD 和設定雜湊。
+
+## Gemini 3.5 Flash-Lite ＋ RAG
+
+`gemini_rag_baseline` 使用和 Lightning RAG Baseline 相同的本機 BGE-M3、FAISS Dense Top-5、`baseline_senior` Prompt 和 200 題順序。FAQ、Semantic Cache、SD 及跨實驗結果匯入均關閉。Google SDK 接收含完整檢索片段的 system／user 訊息。
+
+在 Python 3.11 以上的 GPU 環境安裝 Gemini 專用額外依賴。建議複製現有 GPU 環境再安裝，因為 Gemini 套件可能會升級 LangChain Core。
+
+```powershell
+python -m pip install -r baseline_api/requirements-gemini.txt
+python -m pip check
+```
+
+在啟動 Server 的 PowerShell 設定 `GEMINI_API_KEY`。輸入內容會以遮蔽方式顯示。
+
+```powershell
+$key = Read-Host 'Gemini API Key' -AsSecureString
+$env:GEMINI_API_KEY = [System.Net.NetworkCredential]::new('', $key).Password
+Remove-Variable key
+```
+
+### Smoke Test
+
+Server 視窗：
+
+```powershell
+python -m baseline_api.server --config experiments/configs/final_benchmark/gemini_rag_baseline.json --benchmark-smoke
+```
+
+測試器視窗：
+
+```powershell
+python -X utf8 tests/final_benchmark/run_benchmark.py --experiment gemini_rag_baseline --smoke-only
+```
+
+### 單題、小規模與正式 200 題
+
+結束 Smoke Server。每個模式第一次執行前都用下列指令啟動新的 Server Session：
+
+```powershell
+python -m baseline_api.server --config experiments/configs/final_benchmark/gemini_rag_baseline.json
+```
+
+測試器視窗選一行。單題使用原題庫第 1 題，小規模測試從第 1 題開始取相同題庫前 N 題。
+
+```powershell
+python -X utf8 tests/final_benchmark/run_benchmark.py --experiment gemini_rag_baseline --limit 1
+python -X utf8 tests/final_benchmark/run_benchmark.py --experiment gemini_rag_baseline --limit 10
+python -X utf8 tests/final_benchmark/run_benchmark.py --experiment gemini_rag_baseline
+```
+
+若使用本機資源路徑覆寫，Server 的 `--config` 與測試器的 `--server-config` 應指向同一份 `.local.json`。原命令加 `--resume` 可接續同模式的 State，已完成題目會跳過。429 與明確的 Google HTTP 503 由測試器限次重試，使用可取得的 Retry-After；權限、模型錯誤或空回答會記錄失敗並停止。逾時結果不明時保留待確認狀態，阻止自動重送。
+
+正式 CSV 和 State 寫入 `tests/results/final_benchmark/gemini_rag_baseline/`，限題模式使用 `first_1/`、`first_10/` 等子目錄，Smoke 使用 `smoke/<server-session>/`。CSV 檔名為 `gemini_rag_baseline.csv`，欄位與現有 Benchmark 相同，可以用 `question_number` 配對。Tokens 以 SDK 回報值為準，未回報留空。
+
+Gemini 使用原生 GenerateContent、`max_output_tokens=2048` 和 `thinking_level="minimal"`。Lightning 使用 OpenAI 相容介面、`max_tokens=2048`、`enable_thinking=false`、`temperature=0` 與 `top_p=1`。Gemini 客戶端仍設定 `temperature=0`，但此模型使用供應商固定的取樣參數，LangChain 4.6.0 會從請求移除自訂取樣值。Gemini 的 minimal 與 Lightning 的關閉 thinking 有不同語意，兩者的 token 統計口徑也可能不同。 [Google 模型指南](https://docs.cloud.google.com/gemini/platform/models/guides/gemini-3-5-flash-lite) · [LangChain Gemini 介面](https://reference.langchain.com/python/langchain-google-genai/chat_models/ChatGoogleGenerativeAI)
+
+離線驗證：
+
+```powershell
+python -B -m unittest discover -s tests -p 'test_gemini_baseline.py' -v
+```

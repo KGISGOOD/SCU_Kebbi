@@ -15,7 +15,8 @@ import time
 import urllib.error
 import uuid
 
-from benchmark_configs import EXPERIMENTS, LIGHTNING_EXPERIMENTS, LIGHTNING_VERSION, ROOT, experiment, read_json
+from benchmark_configs import (EXPERIMENTS, GEMINI_EXPERIMENT, LIGHTNING_EXPERIMENTS, LIGHTNING_VERSION,
+                               ROOT, experiment, read_json)
 
 sys.path.insert(0, str(ROOT / 'tests'))
 from run_v6_questions import (GroqHTTPError, exclusive, groq_http_json, nvidia_variant_retry_delay,
@@ -94,7 +95,7 @@ def health(args, expected):
             or not metadata.get('resource_sha256')
             or any(not metadata.get(key) for key in ('prompt_sha256', 'rag_sha256', 'comparison_sha256'))
             or type(metadata.get('completed')) is not int
-            or (expected['provider'] == 'nvidia' and value.get('api_key_configured') is not True)):
+            or (expected['provider'] in ('nvidia', 'gemini') and value.get('api_key_configured') is not True)):
         raise ValueError('API 未就緒，或模型、Prompt、設定與所選實驗不符。')
     scope = 'smoke' if args.smoke_only else 'formal'
     if metadata.get('scope') != scope:
@@ -229,16 +230,19 @@ def failure_row(row, error):
         code = code if isinstance(code, str) and re.fullmatch(r'[a-z0-9_]{1,100}', code) else 'http_error'
         upstream = detail.get('http_status')
         rate_limited = upstream == 429 and code == 'cloud_http_429'
+        gemini_unavailable = (row['provider'] == 'gemini' and upstream == 503 and code == 'cloud_http_503')
+        gemini_empty = row['provider'] == 'gemini' and code == 'cloud_empty_answer'
         message = detail.get('provider_message')
         daily = isinstance(message, str) and re.search(r'\b(?:TPD|RPD)\b|per day|daily|每日', message, re.I)
-        rejected = (rate_limited or upstream in (400, 401, 403, 404, 422)
+        rejected = (rate_limited or gemini_unavailable or gemini_empty or upstream in (400, 401, 403, 404, 422)
                     or error.status in (400, 401, 403, 404, 409, 422)
                     or (error.status == 503 and code in ('busy', 'model_not_ready')))
-        retry = (rate_limited and not daily) or (error.status == 503 and code in ('busy', 'model_not_ready'))
+        retry = ((rate_limited and not daily) or gemini_unavailable
+                 or (error.status == 503 and code in ('busy', 'model_not_ready')))
         safe_message = message if isinstance(message, str) else code
         return (dict(row, http_status=error.status, provider_http_status=upstream,
                      error_type=code, error_message=safe_message, request_id=error.body.get('request_id')),
-                rejected, retry, nvidia_variant_retry_delay(error) if rate_limited else 5)
+                rejected, retry, nvidia_variant_retry_delay(error) if rate_limited or gemini_unavailable else 5)
     rejected = isinstance(getattr(error, 'reason', error), (ConnectionRefusedError, socket.gaierror))
     message = '連線尚未建立' if rejected else '請求結果不明，已停止以避免重複送出'
     return dict(row, error_type=type(error).__name__, error_message=message), rejected, rejected, 5
@@ -288,12 +292,20 @@ def run(args):
     suite_sha256 = fingerprint(plan)
     if args.smoke_only:
         plan = plan[:2]
+    elif args.limit is not None:
+        plan = plan[:args.limit]
     expected = dict(config['benchmark'], provider=model['provider'], model=model['model'],
                     decoding=model['decoding'], config_sha256=fingerprint(config),
                     prompt_version=config['prompt_version'])
     live = health(args, expected)
     directory = OUTPUT / 'smoke' / live['session'] if args.smoke_only else OUTPUT
-    if args.experiment in LIGHTNING_EXPERIMENTS:
+    if args.experiment == GEMINI_EXPERIMENT:
+        directory = OUTPUT / GEMINI_EXPERIMENT
+        if args.smoke_only:
+            directory = directory / 'smoke' / live['session']
+        elif args.limit is not None:
+            directory /= f'first_{args.limit}'
+    elif args.experiment in LIGHTNING_EXPERIMENTS:
         directory /= LIGHTNING_VERSION
     implementation = {
         path.name: hashlib.sha256(path.read_bytes()).hexdigest()
@@ -304,9 +316,13 @@ def run(args):
                     rag_sha256=live['rag_sha256'], comparison_sha256=live['comparison_sha256'],
                     git_commit=git_commit(), runner_sha256=fingerprint(implementation),
                     interval=args.interval, timeout=args.timeout)
-    for number in EXPERIMENTS:
+    # Keep Gemini's journals independent of the numbered benchmark journals.
+    numbers = (GEMINI_EXPERIMENT,) if args.experiment == GEMINI_EXPERIMENT else EXPERIMENTS
+    for number in numbers:
         group_directory = directory if args.smoke_only else (
             OUTPUT / LIGHTNING_VERSION if number in LIGHTNING_EXPERIMENTS else OUTPUT)
+        if number == GEMINI_EXPERIMENT:
+            group_directory = directory
         for recorded in journals(group_directory, number):
             other = recorded['identity']
             keys = ['rag_sha256', 'suite_sha256', 'prompt_sha256']
@@ -362,8 +378,8 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--experiment', required=True, choices=EXPERIMENTS)
-    parser.add_argument('--model', choices=('lightning',))
+    parser.add_argument('--experiment', required=True, choices=(*EXPERIMENTS, GEMINI_EXPERIMENT))
+    parser.add_argument('--model', choices=('lightning', 'gemini'))
     parser.add_argument('--server-config', type=Path)
     parser.add_argument('--base-url', default='http://127.0.0.1:8000')
     parser.add_argument('--timeout', type=float, default=180)
@@ -371,13 +387,19 @@ def main():
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--reuse-lightning', action='store_true', help='驗證並匯入 03 的正式 Lightning 200 題')
     parser.add_argument('--smoke-only', action='store_true', help='只執行題庫前兩題，使用獨立的 Smoke Server session')
+    parser.add_argument('--limit', type=int, help='僅 Gemini：執行題庫前 N 題，寫入獨立目錄')
     args = parser.parse_args()
     if (not math.isfinite(args.timeout) or args.timeout <= 0
             or not math.isfinite(args.interval) or args.interval < 0):
         parser.error('--timeout 須為正數，--interval 須為非負數。')
     if args.reuse_lightning and (args.experiment != '04' or args.resume or args.smoke_only):
         parser.error('--reuse-lightning 僅適用於新的 04 正式紀錄。')
+    if args.limit is not None and (args.experiment != GEMINI_EXPERIMENT or args.smoke_only
+                                   or not 1 <= args.limit < 200):
+        parser.error('--limit 只適用於 Gemini 的 1 至 199 題，且不可搭配 --smoke-only。')
     lock_directory = OUTPUT / 'smoke' if args.smoke_only else OUTPUT
+    if args.experiment == GEMINI_EXPERIMENT:
+        lock_directory = OUTPUT / GEMINI_EXPERIMENT
     try:
         lock_directory.mkdir(parents=True, exist_ok=True)
         with exclusive(lock_directory / 'benchmark.lock'):

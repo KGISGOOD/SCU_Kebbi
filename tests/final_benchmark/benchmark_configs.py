@@ -6,6 +6,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CONFIGS = Path(__file__).resolve().parent / 'configs'
 SERVER_CONFIGS = ROOT / 'experiments/configs/final_benchmark'
 EXPERIMENTS = tuple(f'{number:02}' for number in range(1, 8))
+GEMINI_EXPERIMENT = 'gemini_rag_baseline'
 LIGHTNING_EXPERIMENTS = EXPERIMENTS[2:]
 LIGHTNING_VERSION = 'lightning_v2'
 LIGHTNING_SWITCHES = {
@@ -19,7 +20,10 @@ def read_json(path):
 
 
 def experiment(number, model_alias, override):
-    manifest_path, = CONFIGS.glob(f'{number}_*.json')
+    if number == GEMINI_EXPERIMENT:
+        manifest_path = CONFIGS / f'{GEMINI_EXPERIMENT}.json'
+    else:
+        manifest_path, = CONFIGS.glob(f'{number}_*.json')
     manifest = read_json(manifest_path)
     models = manifest['models']
     if model_alias is None and len(models) == 1:
@@ -28,6 +32,13 @@ def experiment(number, model_alias, override):
         raise ValueError(f'{number} 的 --model 必須是 {", ".join(models)}')
     model = models[model_alias]
     template = read_json(SERVER_CONFIGS / (model['server'] + '.json'))
+    if number == GEMINI_EXPERIMENT:
+        from baseline_api.gemini import MODEL, validate_gemini
+        baseline = read_json(SERVER_CONFIGS / '03_cloud_lightning.json')
+        validate_gemini(template)
+        if (template != dict(baseline, cloud=template['cloud'])
+                or (model['provider'], model['model'], model['decoding']) != ('gemini', MODEL, 'Cloud')):
+            raise ValueError('Gemini 必須沿用 Lightning 的 RAG 基準與輸出上限。')
     if number in LIGHTNING_EXPERIMENTS:
         baseline = read_json(SERVER_CONFIGS / '03_cloud_lightning.json')
         faq, cache = LIGHTNING_SWITCHES[number]

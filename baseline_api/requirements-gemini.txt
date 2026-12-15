@@ -1,0 +1,2 @@
+# Optional Gemini adapter. Install alongside the normal GPU/API dependencies.
+langchain-google-genai==4.6.0

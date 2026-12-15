@@ -25,7 +25,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StrictStr
 from baseline_api.timing_output import seconds_text, timing_json, executed_stage_timings
-from baseline_api.cloud import CloudError, nvidia_history_filename, nvidia_variant
+from baseline_api.cloud import CloudError, PROVIDERS, nvidia_history_filename, nvidia_variant
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -395,7 +395,7 @@ def create_app(config_path, run_dir=None, *, benchmark_smoke=False):
                                          'nvidia_experiment': nvidia_experiment} if nvidia_experiment else {}),
                                      **({'provider': config['cloud']['provider'], 'model': config['cloud']['model'],
                                          'api_key_configured': bool(os.environ.get(
-                                             {'groq': 'GROQ_API_KEY', 'nvidia': 'NVIDIA_API_KEY'}[config['cloud']['provider']], '').strip())}
+                                             PROVIDERS[config['cloud']['provider']], '').strip())}
                                         if cloud_mode else {}),
                                      **({'benchmark': {**benchmark_identity, 'session': state.benchmark_session,
                                                        'scope': benchmark_scope,

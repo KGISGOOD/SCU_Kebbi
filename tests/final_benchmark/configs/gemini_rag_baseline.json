@@ -1,0 +1,12 @@
+{
+  "name": "Gemini 3.5 Flash-Lite + RAG Baseline",
+  "csv": "gemini_rag_baseline.csv",
+  "models": {
+    "gemini": {
+      "server": "gemini_rag_baseline",
+      "provider": "gemini",
+      "model": "gemini-3.5-flash-lite",
+      "decoding": "Cloud"
+    }
+  }
+}

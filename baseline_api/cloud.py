@@ -13,7 +13,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-PROVIDERS = {'groq': 'GROQ_API_KEY', 'nvidia': 'NVIDIA_API_KEY'}
+PROVIDERS = {'groq': 'GROQ_API_KEY', 'nvidia': 'NVIDIA_API_KEY', 'gemini': 'GEMINI_API_KEY'}
 GROQ_GPT_OSS_MODELS = {'openai/gpt-oss-20b', 'openai/gpt-oss-120b'}
 # NVIDIA's model-specific NIM references document this same parameter for these
 # two models. This is NOT a blanket permission for other NVIDIA reasoning models.
@@ -127,12 +127,12 @@ def validate_cloud(config):
     if not isinstance(options, dict) or set(options) != keys:
         raise ValueError('cloud requires provider/model/base_url/timeout_seconds/max_retries/generation; no API keys in JSON')
     if options['provider'] not in PROVIDERS:
-        raise ValueError('cloud provider must be groq or nvidia')
+        raise ValueError('cloud provider must be groq, nvidia or gemini')
     if not isinstance(options['base_url'], str):
         raise ValueError('cloud base_url must be a string')
     url = urllib.parse.urlsplit(options['base_url'])
     if (url.scheme != 'https' or not url.hostname or url.username or url.password or url.query or url.fragment
-            or not url.path.rstrip('/').endswith('/v1')):
+            or (options['provider'] != 'gemini' and not url.path.rstrip('/').endswith('/v1'))):
         raise ValueError('cloud base_url must be HTTPS, end in /v1 and contain no credentials/query')
     if not isinstance(options['model'], str) or not options['model'].strip():
         raise ValueError('explicit Cloud Model ID required')
@@ -145,6 +145,10 @@ def validate_cloud(config):
     if timeout * (retries + 1) + 2 * retries >= config['request_timeout_seconds']:
         raise ValueError('local request_timeout_seconds must exceed the complete Cloud timeout/retry budget')
     params = options['generation']
+    if options['provider'] == 'gemini':
+        from .gemini import validate_gemini
+        validate_gemini(config)
+        return
     # Only a small common, explicit API subset. Never silently remove unsupported parameters.
     if not isinstance(params, dict) or set(params) - {'reasoning_effort', 'enable_thinking'} != {'temperature', 'top_p'}:
         raise ValueError('Cloud generation requires temperature/top_p; reasoning options must match documented provider/model support')
@@ -176,6 +180,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 class CloudLLM:
     def __init__(self, config):
         validate_cloud(config)
+        if config['cloud']['provider'] == 'gemini':
+            raise ValueError('Gemini requires the Gemini adapter')
         self.options = deepcopy(config['cloud'])
         self.env_name = PROVIDERS[self.options['provider']]
         if not os.environ.get(self.env_name, '').strip():
@@ -315,5 +321,9 @@ class CloudLLM:
 
 def create_cloud_adapter(root, config):
     from experiments.shared.a0_adapter import A0Adapter
-    llm = CloudLLM(config)  # Check credentials before hashing/loading local BGE resources.
+    if config['cloud']['provider'] == 'gemini':
+        from .gemini import GeminiLLM
+        llm = GeminiLLM(config)
+    else:
+        llm = CloudLLM(config)
     return A0Adapter(root, config, llm_factory=lambda _: llm)
