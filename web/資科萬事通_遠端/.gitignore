@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+.env*
+!.env.speech.example
+!.env.django.example
+.stop-*
+node_modules/
+.venv-django/
+static_collected/
+*.zip

@@ -1,0 +1,17 @@
+{% load static %}<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="和虛擬教授聊聊東吳大學資料科學系。">
+  <title>資科萬事通</title>
+  <link rel="icon" href="{% static 'favicon.svg' %}">
+  <link rel="stylesheet" href="{% static 'app.css' %}">
+</head>
+<body>
+  <div id="root"></div>
+  <noscript>請啟用瀏覽器的 JavaScript 以顯示虛擬教授。</noscript>
+  <script src="{% static 'website/django_bridge.js' %}"></script>
+  <script type="module" src="{% static 'app.js' %}"></script>
+</body>
+</html>

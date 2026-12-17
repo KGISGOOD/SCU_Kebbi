@@ -1,0 +1,30 @@
+{
+  "model": "character-validated.glb",
+  "status": "development_candidate_not_production_ready",
+  "author": "Canino3d",
+  "license": "CC BY 4.0",
+  "source": "https://sketchfab.com/3d-models/free-cartoon-game-man-character-rigged-a69c8962f4a14ea89bf623d716a81411",
+  "expressions": {
+    "blinkBoth": "Morpher_CC_Base_Body.Eye_Blink",
+    "blinkLeft": "Morpher_CC_Base_Body.Eye_Blink_L",
+    "blinkRight": "Morpher_CC_Base_Body.Eye_Blink_R",
+    "smile": "Morpher_CC_Base_Body.Mouth_Smile",
+    "mouthOpen": "Morpher_CC_Base_Body.Mouth_Open"
+  },
+  "speechShapeCandidates": {
+    "Open": "Morpher_CC_Base_Body.Open",
+    "Explosive": "Morpher_CC_Base_Body.Explosive",
+    "Dental_Lip": "Morpher_CC_Base_Body.Dental_Lip",
+    "Tight_O": "Morpher_CC_Base_Body.Tight_O",
+    "Tight": "Morpher_CC_Base_Body.Tight",
+    "Wide": "Morpher_CC_Base_Body.Wide",
+    "Affricate": "Morpher_CC_Base_Body.Affricate",
+    "Lip_Open": "Morpher_CC_Base_Body.Lip_Open"
+  },
+  "notes": [
+    "These are exact model target names, not a validated phoneme/viseme time mapping.",
+    "Apply matching target names to all material-split facial meshes.",
+    "Coordinate jaw and teeth bones with lip/tongue deformations.",
+    "No automatic idle, STT, TTS, subtitles or audio synchronization has been implemented here."
+  ]
+}

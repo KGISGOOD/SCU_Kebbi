@@ -1,0 +1,11 @@
+# Replace this example domain AFTER confirming DNS and inbound connectivity.
+# Django/Waitress must listen on loopback, not on a public interface.
+qa.example.com {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:3000 {
+        transport http {
+            read_timeout 70s
+            write_timeout 70s
+        }
+    }
+}
