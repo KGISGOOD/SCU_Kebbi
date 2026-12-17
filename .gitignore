@@ -6,6 +6,15 @@ __pycache__/
 # Local environments
 .venv/
 venv/
+.venv-local-api/
+
+# Credentials stay local at every directory depth; only examples may be tracked.
+.env
+.env.*
+*.env
+!.env.example
+!.env.*.example
+!*.env.example
 
 # Logs and temporary files
 *.log
