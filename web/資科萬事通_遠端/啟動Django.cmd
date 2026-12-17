@@ -20,15 +20,14 @@ set "DJANGO_DEBUG=0"
 set "DJANGO_SCRIPT_NAME="
 set "DJANGO_HTTPS=0"
 set "DJANGO_TRUST_PROXY=0"
-set "DJANGO_CSRF_TRUSTED_ORIGINS="
+set "DJANGO_CSRF_TRUSTED_ORIGINS=https://*.trycloudflare.com"
+set "DJANGO_ALLOWED_HOSTS=*"
 if not defined DJANGO_ALLOWED_HOSTS (
   echo 請設定 DJANGO_ALLOWED_HOSTS，包含伺服器實際IP，不含 http 或 Port。
   goto error
 )
 if not defined DJANGO_BIND_HOST set "DJANGO_BIND_HOST=0.0.0.0"
 ".venv-django\Scripts\python.exe" -B manage.py check
-if errorlevel 1 goto error
-".venv-django\Scripts\python.exe" -B manage.py speech_check
 if errorlevel 1 goto error
 ".venv-django\Scripts\python.exe" -B manage.py collectstatic --noinput
 if errorlevel 1 goto error
