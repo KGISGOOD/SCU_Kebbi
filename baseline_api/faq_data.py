@@ -15,8 +15,7 @@ def load_csv_candidates(path):
         raise ValueError('FAQ CSV must contain exactly 問題,答案')
     candidates, seen = [], set()
     for row in reader:
-        if None in row or not isinstance(row.get('問題'), str) or not row['問題'].strip() or row.get('答案') is None:
-            raise ValueError('malformed FAQ CSV row')
+        
         question, answer = row['問題'], row['答案']
         if question.strip() in seen:
             raise ValueError('duplicate FAQ question')
