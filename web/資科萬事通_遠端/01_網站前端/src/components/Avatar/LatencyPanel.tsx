@@ -32,6 +32,11 @@ export default function LatencyPanel() {
             {records.map(item => <option key={item.id} value={item.id}>#{item.id} {item.source === 'voice' ? '語音' : '文字'}・{statuses[item.status]}</option>)}
           </select>
         </label>
+        <small data-speech-provider={record.details.provider ?? 'none'}>
+          本題語音：{record.details.provider === 'azure' ? 'Azure Speech' : record.details.provider === 'browser' ? '瀏覽器內建語音（備援）' : '尚未選擇／靜音'}
+          {record.details.voice ? ` · ${record.details.voice}` : ''}
+          {record.details.provider ? record.marks.audioStarted !== undefined ? ' · 已開始播放' : ' · 尚未開始播放' : ''}
+        </small>
         <table aria-label="問答耗時明細" style={{ width: '100%', fontSize: 10, lineHeight: 1.6, marginTop: 6 }}>
           <tbody>
             {labels.filter(([phase]) => record.phases[phase]).map(([phase, label]) => <tr key={phase}>

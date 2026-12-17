@@ -81,10 +81,10 @@ export async function speakText(text: string, onSentenceStart?: (sentence: strin
     if (sessionId !== speechSessionId) return;
     if (provider === 'azure' && !status?.configured) throw new Error(status?.message || 'Azure Speech 尚未設定。');
     if (status?.configured) {
-      timing?.info({ provider: 'azure' });
+      timing?.info({ provider: 'azure', voice: status.voice });
       setSpeechPlayback({ active: true, started: false, paused: false, voice: status.voice, sentence: 0 });
       await playAzureSpeech(segments.map(({ spoken }) => spoken), controller.signal, {
-        onReady: (voice) => { if (sessionId === speechSessionId) setSpeechPlayback({ voice }); },
+        onReady: (voice) => { if (sessionId === speechSessionId) { timing?.info({ voice }); setSpeechPlayback({ voice }); } },
         onPlaying: () => { if (sessionId === speechSessionId) setSpeechPlayback({ active: true, started: true, paused: false }); },
         onPaused: () => { if (sessionId === speechSessionId) setSpeechPlayback({ paused: true }); },
         onSubtitle: (index) => {
@@ -101,6 +101,7 @@ export async function speakText(text: string, onSentenceStart?: (sentence: strin
     const voice = await waitForMaleChineseVoice(); finishVoice?.();
     if (sessionId !== speechSessionId) return;
     if (!voice) throw new Error('此瀏覽器尚未提供中文男聲，請設定 Azure Speech 或在 Chrome 使用 Windows Zhiwei 語音。');
+    timing?.info({ voice: voice.name });
     setSpeechPlayback({ active: true, started: false, paused: false, voice: voice.name, sentence: 0 });
     for (const { subtitle, spoken, captionIndex } of segments) {
       if (sessionId !== speechSessionId) return;

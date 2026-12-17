@@ -16,6 +16,7 @@ from django.views.decorators.csrf import ensure_csrf_cookie
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
 from . import upstream
+from . import speech_diagnostics
 
 _requests_lock = threading.Lock()
 _speech_lock = threading.Lock()
@@ -120,7 +121,10 @@ def get_speech():
 def speech(request):
     service = get_speech()
     if request.method == 'GET':
-        return reply(service.status())
+        try:
+            return reply(speech_diagnostics.status(service))
+        except Exception:
+            return reply({'error': '無法讀取語音設定，請確認網站環境與設定檔權限。'}, 503)
     try:
         body = read_json(request)
         state = service.status()

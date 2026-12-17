@@ -26,13 +26,39 @@ py -3.13 -m venv .venv-django
 .\.venv-django\Scripts\python.exe -m pip install -r requirements-django.txt
 ```
 
-要沿用原 Azure 語音，再安裝原有的選用依賴：
+網站依賴已包含原版 Azure SDK。先前只安裝Django套件的環境，請重新安裝更新後的清單；也可直接補裝原語音依賴：
 
 ```powershell
 .\.venv-django\Scripts\python.exe -m pip install -r '02_語音服務/requirements-speech.txt'
 ```
 
 Azure仍從遠端 `SPEECH_KEY`、`SPEECH_REGION`、`SPEECH_VOICE` 或原本的 `.env.speech` 讀取；不要將真實值寫入程式、提交Git或傳給開發工具。語音模組在網站程序內使用，不需要另外開語音Port。
+
+`.env.speech` 必須位於 `web/資科萬事通_遠端/02_語音服務/.env.speech`，不是 `scu_site/` 或虛擬環境內。相同名稱的環境變數優先於檔案；預設Voice為 `zh-TW-YunJheNeural`。請保留原站使用的值，不要為了排錯任意換Voice。新 `.venv-django` 不會沿用舊 `.venv` 的已安裝套件。
+
+## 展示前確認 Azure，而不是瀏覽器備援
+
+啟動器新增無合成的 `speech_check`，會顯示目前Python路徑、SDK版本、設定來源與是否就緒，不輸出金鑰。未就緒時明確警告，但仍可啟動網站保留備援。
+
+```powershell
+# 只檢查本機套件與設定，不送Azure請求。
+.\.venv-django\Scripts\python.exe -B manage.py speech_check --require-azure
+Invoke-RestMethod 'http://127.0.0.1:2330/api/speech' | ConvertTo-Json -Depth 5
+```
+
+`configured=true` 只代表套件及設定可用，`synthesis_verified=false` 是刻意的，不能當成已驗證金鑰或已播放。`diagnostics.sdk_available`、`sdk_version`、`key_source`、`region_source`、`voice_source` 可協助辨識是否使用正確環境；不回傳金鑰或內容雜湊。
+
+以下為**你在遠端手動執行**的真實合成測試，會使用一次Azure額度；不要把它當成無費用的健康檢查：
+
+```powershell
+.\.venv-django\Scripts\python.exe -B manage.py speech_check --synthesize --text '你好，我是資科萬事通。這是一段語音與嘴型同步測試。'
+```
+
+它只呼叫原版合成一次，驗證provider與Voice、完整24kHz／16-bit／單聲道WAV、字幕時間及非空viseme，成功才顯示 `synthesis_verified=true`，不印出音訊。沒有嘴型資料時不算通過。它不播放聲音；接著在網頁「人物動作預覽」按「檢查 Azure 設定」與「試聽 Azure 男聲」，確認音訊、字幕與嘴型。明確的Azure試聽不允許靠瀏覽器備援通過。
+
+完成文字問答後，展開「耗時量測」可查看「本題語音」：Azure Speech或瀏覽器內建語音、Voice名稱、是否已開始播放。尚未播放時不宣稱已使用Azure。自動模式在Azure未配置時仍保留瀏覽器備援；Azure已選用但合成失敗時會報錯，不偷偷改用瀏覽器。
+
+原語音核心保持不變：SSML語速 `-3%`，WAV為24kHz、16-bit單聲道；字幕bookmark及viseme事件的100ns時間轉為秒。前端仍以音訊currentTime同步字幕與嘴型，不另外用Django計時。安裝或變更環境後，Ctrl+C停止並重新執行 `啟動Django.cmd`，再以Ctrl+F5重新整理頁面。
 
 ## 每次啟動 Django
 
@@ -112,6 +138,6 @@ Python測試使用Mock API／語音，包含HTTP IP、CSRF、錯誤處理、重�
 
 ## 檔案維護
 
-網站入口為 `manage.py`、`scu_site/`、`website/` 與 `啟動Django.cmd`；原 `01_網站前端/`、`02_語音服務/`、角色與授權說明保留。此次撤回尚未採用的子路徑修改，恢復原已驗證React建置檔，無需重新編譯前端。
+網站入口為 `manage.py`、`scu_site/`、`website/` 與 `啟動Django.cmd`；原 `01_網站前端/`、`02_語音服務/`、角色與授權說明保留。此次已附上包含語音來源標示的 `web/app.js`，部署不需安裝Node或重新編譯，只需同步並collectstatic。
 
-未來修改React原始碼才需使用原npm建置流程；原compiled CSS含內嵌背景素材，重建前應保留已驗證樣式。更新網站後執行collectstatic並重啟網站。不要將 `.venv*`、`static_collected/`、真實`.env`、金鑰或ZIP備份加入Git。
+未來修改React原始碼才需使用原npm建置流程；原compiled CSS含內嵌背景素材，純JavaScript改動可先設 `$env:SCU_BUILD_JS_ONLY='1'` 再執行 `npm.cmd run build`，保留原已驗證CSS。更新網站後執行collectstatic並重啟網站。不要將 `.venv*`、`static_collected/`、真實`.env`、金鑰或ZIP備份加入Git。

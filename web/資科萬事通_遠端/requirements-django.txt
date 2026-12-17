@@ -1,3 +1,5 @@
 Django>=5.2,<5.3
 whitenoise>=6.9,<7
 waitress>=3,<4
+# Match the original website's Azure SDK in the independent Django environment.
+-r 02_語音服務/requirements-speech.txt

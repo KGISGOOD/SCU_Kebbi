@@ -17,7 +17,7 @@ export type InteractionMeasurement = {
   marks: Partial<Record<TimingMark, number>>;
   details: {
     answerCharacters?: number; spokenCharacters?: number; subtitleCount?: number;
-    provider?: 'azure' | 'browser'; chatAttempts?: number; synthesisAttempts?: number;
+    provider?: 'azure' | 'browser'; voice?: string; chatAttempts?: number; synthesisAttempts?: number;
     chatStatuses?: number[]; synthesisStatuses?: number[]; audioDurationSeconds?: number;
     speechBatchCount?: number; maximumTransitionGapMs?: number; speechBatches?: SpeechBatchMeasurement[];
   };
@@ -32,7 +32,7 @@ export type InteractionTimer = {
   finish: (outcome: TimingOutcome) => void;
 };
 
-/** In-memory numeric diagnostics only: no question, answer, audio or credentials. */
+/** In-memory timing and public voice labels: no question, answer, audio or credentials. */
 export function createInteractionTimingStore(now = () => performance.now(), date = () => new Date().toISOString()) {
   let sequence = 0;
   let records: readonly InteractionMeasurement[] = [];

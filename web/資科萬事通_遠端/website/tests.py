@@ -145,7 +145,7 @@ class WebsiteTests(SimpleTestCase):
         service = SimpleNamespace(status=Mock(return_value={'configured': True, 'voice': 'fixture', 'message': 'ok'}),
                                   speak=Mock(return_value=audio), SpeechError=SpeechFailure,
                                   speech_pool=SimpleNamespace(warm=Mock(return_value={'warmed': 2})),
-                                  speech_settings=Mock(return_value={}))
+                                  speech_settings=Mock(return_value={}), BASE_DIR=settings.BASE_DIR / 'website')
         with patch('website.views.get_speech', return_value=service):
             response = self.client.post('/api/speech', json.dumps({'sentences': ['中文字幕']}),
                                         content_type='application/json', HTTP_X_CSRFTOKEN=self.csrf)

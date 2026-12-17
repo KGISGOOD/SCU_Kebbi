@@ -28,6 +28,8 @@ if not defined DJANGO_ALLOWED_HOSTS (
 if not defined DJANGO_BIND_HOST set "DJANGO_BIND_HOST=0.0.0.0"
 ".venv-django\Scripts\python.exe" -B manage.py check
 if errorlevel 1 goto error
+".venv-django\Scripts\python.exe" -B manage.py speech_check
+if errorlevel 1 goto error
 ".venv-django\Scripts\python.exe" -B manage.py collectstatic --noinput
 if errorlevel 1 goto error
 echo Django 網站啟動於 %DJANGO_BIND_HOST%:2330

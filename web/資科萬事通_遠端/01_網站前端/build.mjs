@@ -16,5 +16,10 @@ await esbuild.build({
     'react-dom': path.join(packages, 'react-dom'),
   },
   define: { 'process.env.NODE_ENV': '"production"' },
+  // Transport/diagnostic-only builds retain the validated embedded-background CSS.
+  plugins: process.env.SCU_BUILD_JS_ONLY === '1' ? [{
+    name: 'preserve-existing-stylesheet',
+    setup(build) { build.onLoad({ filter: /globals\.css$/ }, () => ({ contents: '', loader: 'js' })); },
+  }] : [],
   outfile: 'web/app.js', logLevel: 'info',
 });
