@@ -29,6 +29,9 @@ if not defined DJANGO_ALLOWED_HOSTS (
 if not defined DJANGO_BIND_HOST set "DJANGO_BIND_HOST=0.0.0.0"
 ".venv-django\Scripts\python.exe" -B manage.py check
 if errorlevel 1 goto error
+rem Offline readiness check. The website can still start with browser fallback.
+".venv-django\Scripts\python.exe" -B manage.py speech_check
+if errorlevel 1 echo Azure Speech 環境檢查失敗，請查看上方診斷。
 ".venv-django\Scripts\python.exe" -B manage.py collectstatic --noinput
 if errorlevel 1 goto error
 echo Django 網站啟動於 %DJANGO_BIND_HOST%:2330

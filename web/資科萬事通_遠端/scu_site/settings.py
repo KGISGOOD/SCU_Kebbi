@@ -69,7 +69,7 @@ SECURE_PROXY_SSL_HEADER = (('HTTP_X_FORWARDED_PROTO', 'https')
 # Existing React and 3D URLs are rooted at /. Serve only public static assets.
 STATIC_URL = '/'
 WHITENOISE_STATIC_PREFIX = '/'
-MEDIA_URL = '/uploads/'  # Distinct from static URLs; no upload endpoint is provided.
+MEDIA_URL = None  # No uploads. A media URL under root STATIC_URL breaks Django in DEBUG.
 STATIC_ROOT = BASE_DIR / 'static_collected'
 STATICFILES_DIRS = [BASE_DIR / '01_網站前端' / 'web']
 STORAGES = {'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},

@@ -235,6 +235,15 @@ class TransportTests(SimpleTestCase):
 
 
 class ConfigurationTests(SimpleTestCase):
+    @override_settings(DEBUG=True, STATIC_URL='/')
+    def test_debug_home_can_load_avatar_assets(self):
+        from django.contrib.staticfiles.storage import StaticFilesStorage
+
+        self.assertEqual(StaticFilesStorage().url('app.js'), '/app.js')
+        response = Client().get('/')
+        self.assertContains(response, 'src="/app.js"')
+        self.assertContains(response, 'src="/website/django_bridge.js"')
+
     def test_runserver_defaults_to_website_port_2330(self):
         from django.core.management import get_commands, load_command_class
         command = load_command_class(get_commands()['runserver'], 'runserver')
